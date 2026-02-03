@@ -1,0 +1,8 @@
+# Mooshimeter Python Interface - Requirements
+# Python 3.7+
+
+# BLE Communication
+bleak>=0.21.0
+
+# Optional: For better Windows BLE support
+# pywin32>=305  # Windows only

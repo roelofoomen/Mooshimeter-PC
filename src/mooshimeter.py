@@ -109,7 +109,8 @@ class Mooshimeter:
             peripheral: Connected BLE peripheral
         """
         self.peripheral = peripheral
-        self.seq_n = -1  # -1 until the first packet arrives
+        self.seq_n = -1  # Last received sequence number; -1 until the first packet
+        self.send_seq_n = 0  # Sequence number for the next packet we send
         self.aggregate = []
         self.verbose = False  # Can be set from outside for debug output
         # Set when the full config tree has been received and unpacked
@@ -337,10 +338,12 @@ class Mooshimeter:
         if len(payload) > 19:
             raise Exception("Payload too long (max 19 bytes)")
         
-        # Add sequence number
+        # Prefix a sequence number that counts up per packet, as the official
+        # Android and iOS apps do, so the meter can tell packets apart
         b = BytePack()
-        b.put(0)  # Sequence number (not used for sending)
+        b.put(self.send_seq_n)
         b.put(payload)
+        self.send_seq_n = (self.send_seq_n + 1) & 0xFF
         
         # Write to SERIN characteristic
         await self.peripheral.write_characteristic(

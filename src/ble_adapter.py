@@ -65,6 +65,7 @@ class BLEPeripheral:
         
         self.client: Optional[BleakClient] = None
         self.connected = False
+        self._disconnect_requested = False
         self.characteristics: Dict[str, BleakGATTCharacteristic] = {}
         self.notify_callbacks: Dict[str, Callable] = {}
     
@@ -79,6 +80,7 @@ class BLEPeripheral:
             # Create client with timeout parameter
             # On Windows, setting a longer timeout can help prevent premature disconnects
             self.client = BleakClient(self.device, timeout=30.0, disconnected_callback=self._on_disconnect)
+            self._disconnect_requested = False
             await self.client.connect()
             self.connected = True
             
@@ -97,38 +99,38 @@ class BLEPeripheral:
     def _on_disconnect(self, client):
         """Callback when device disconnects."""
         self.connected = False
-        print(f"\n[BLE] Device {self.name} disconnected unexpectedly!")
+        if not self._disconnect_requested:
+            print(f"\n[BLE] Device {self.name} disconnected unexpectedly!")
     
     async def disconnect(self):
         """Disconnect from the peripheral."""
         if self.client and self.connected:
+            self._disconnect_requested = True
             await self.client.disconnect()
             self.connected = False
             print(f"Disconnected from {self.name}")
     
-    async def update_rssi(self) -> int:
+    async def update_rssi(self, timeout: float = 2.0) -> int:
         """
-        Update RSSI by doing a quick scan for this device.
-        
+        Read the RSSI of the connected peripheral.
+
+        A connected peripheral usually stops advertising, so scanning can't
+        refresh RSSI. Where the bleak backend supports reading RSSI from the
+        connection (CoreBluetooth on macOS), use that; otherwise keep the
+        last known value.
+
         Returns:
-            Current RSSI value in dBm
+            Current (or last known) RSSI value in dBm
         """
+        backend = getattr(self.client, '_backend', None)
+        get_rssi = getattr(backend, 'get_rssi', None)
+        if get_rssi is None or not self.connected:
+            return self.rssi
         try:
-            # Quick scan to get fresh RSSI
-            scanner = BleakScanner()
-            devices = await scanner.discover(timeout=0.5, return_adv=True)
-            
-            # Find our device by address
-            for addr, (dev, adv_data) in devices.items():
-                if addr.lower() == self.address.lower():
-                    self.rssi = adv_data.rssi
-                    return self.rssi
-            
-            # Device not found in scan, keep old value
-            return self.rssi
+            self.rssi = int(await asyncio.wait_for(get_rssi(), timeout))
         except Exception:
-            # On error, return last known RSSI
-            return self.rssi
+            pass  # Keep last known value
+        return self.rssi
     
     async def read_characteristic(self, uuid: UUID) -> bytes:
         """
@@ -227,26 +229,15 @@ class BLEAdapter:
         if service_uuids:
             service_filter = [uuid.as_string() for uuid in service_uuids]
         
-        # Scan for devices
+        # Scan for devices, keeping the advertisement data (RSSI, services)
         devices = await BleakScanner.discover(
             timeout=duration,
-            service_uuids=service_filter
+            service_uuids=service_filter,
+            return_adv=True
         )
         
         # Create BLEPeripheral objects
-        peripherals = []
-        for device in devices:
-            # Get advertisement data
-            scanner = BleakScanner()
-            discovered = await scanner.discover(timeout=0.5, return_adv=True)
-            adv_data = discovered.get(device.address)
-            
-            if adv_data:
-                peripheral = BLEPeripheral(device, adv_data[1])
-            else:
-                peripheral = BLEPeripheral(device)
-            
-            peripherals.append(peripheral)
+        peripherals = [BLEPeripheral(device, adv) for device, adv in devices.values()]
         
         return peripherals
     

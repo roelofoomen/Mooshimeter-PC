@@ -110,6 +110,19 @@ class BLEPeripheral:
             self.connected = False
             print(f"Disconnected from {self.name}")
     
+    def _rssi_reader(self):
+        """The backend's RSSI read for a live connection, or None.
+
+        Only bleak's CoreBluetooth backend (macOS) has one. It's a private
+        attribute, so a bleak upgrade may remove it.
+        """
+        return getattr(getattr(self.client, '_backend', None), 'get_rssi', None)
+
+    @property
+    def can_read_rssi(self) -> bool:
+        """True if RSSI can be refreshed while connected."""
+        return self._rssi_reader() is not None
+
     async def update_rssi(self, timeout: float = 2.0) -> int:
         """
         Read the RSSI of the connected peripheral.
@@ -122,8 +135,7 @@ class BLEPeripheral:
         Returns:
             Current (or last known) RSSI value in dBm
         """
-        backend = getattr(self.client, '_backend', None)
-        get_rssi = getattr(backend, 'get_rssi', None)
+        get_rssi = self._rssi_reader()
         if get_rssi is None or not self.connected:
             return self.rssi
         try:

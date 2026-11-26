@@ -69,6 +69,9 @@ def plausible(value) -> bool:
             and not (0 < abs(value) < 1e-30) and abs(value) < 1e15)
 
 
+# Seconds between RSSI reads, as in the official apps' live signal display
+RSSI_INTERVAL = 2.0
+
 # Terminal escape sequences: CSI (ESC [ ... final byte), SS3 (ESC O x) or a
 # lone ESC
 ESCAPE_SEQUENCE = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|O.|.)?', re.DOTALL)
@@ -156,6 +159,7 @@ class MooshimeterTerminal:
         self.sample_rate = "Unknown"
         self.sample_depth = "Unknown"
         self.rssi = -100  # Signal strength
+        self.rssi_task = None  # Background RSSI read, see _refresh_rssi
         
         # Data logging
         self.logging_enabled = False
@@ -333,6 +337,16 @@ class MooshimeterTerminal:
 
         self.ch1_label = mode['name']
         self.ch1_unit = mode['unit']
+    
+    async def _refresh_rssi(self):
+        """Read RSSI from the connected meter (run as a background task)."""
+        try:
+            self.rssi = await self.mooshimeter.peripheral.update_rssi()
+            if self.verbose_mode:
+                print(f"\n[DEBUG] RSSI updated: {self.rssi} dBm")
+        except Exception as e:
+            if self.verbose_mode:
+                print(f"\n[DEBUG] RSSI update error: {e}")
     
     async def process_keyboard_input(self):
         """Process keyboard commands."""
@@ -605,6 +619,10 @@ class MooshimeterTerminal:
         ch2_rng = self.ch2_ranges[self.current_voltage_range_idx] if self.ch2_ranges else None
         ch2_str = self._format_reading(self.ch2_value, ch2_rng[1] if ch2_rng else None, 'OVER', Colors.GREEN)
         
+        # Without live RSSI reads (bleak only has them on macOS) the value is from the scan
+        peripheral = self.mooshimeter.peripheral if self.mooshimeter else None
+        rssi_note = "" if peripheral is None or peripheral.can_read_rssi else f" {Colors.DIM}(at connect){Colors.RESET}"
+        
         # Range labels, e.g. " [10kΩ]"
         ch1_range_str = f" [{ch1_rng[0]}]" if ch1_rng else ""
         ch2_range_str = f" [{ch2_rng[0]}]" if ch2_rng else ""
@@ -626,7 +644,7 @@ class MooshimeterTerminal:
 ├────────────────────────────────────────────────────────────┤
 │  {Colors.DIM}CH2{Colors.RESET} {Colors.YELLOW}{self.ch2_label:10s}{Colors.RESET}:  {ch2_str} {Colors.YELLOW}{self.ch2_unit:4s}{Colors.RESET}{ch2_range_str:12s}              │
 └────────────────────────────────────────────────────────────┘
-  RSSI: {Colors.CYAN}{self.rssi:4d} dBm{Colors.RESET}  Samples: {Colors.MAGENTA}{self.sample_count:6d}{Colors.RESET}
+  RSSI: {Colors.CYAN}{self.rssi:4d} dBm{Colors.RESET}{rssi_note}  Samples: {Colors.MAGENTA}{self.sample_count:6d}{Colors.RESET}
   Rate: {self.sample_rate:8s}  Depth: {self.sample_depth:4s}
 
   {Colors.BOLD}Controls:{Colors.RESET} {Colors.GREEN}M/m{Colors.RESET}:CH1 Mode  {Colors.GREEN}S/s{Colors.RESET}:CH1 Range  {Colors.GREEN}V/v{Colors.RESET}:CH2 Range
@@ -732,16 +750,12 @@ class MooshimeterTerminal:
                     if reconnect_attempts > 0:
                         reconnect_attempts = 0
                     
-                    # Read RSSI from the connection every 10 seconds
-                    if time.time() - last_rssi >= 10:
+                    # Read RSSI from the connection every RSSI_INTERVAL seconds, in the
+                    # background: on an idle link a read took about 750 ms, and
+                    # it can take up to the 2 s timeout if the meter doesn't answer.
+                    if time.time() - last_rssi >= RSSI_INTERVAL and (self.rssi_task is None or self.rssi_task.done()):
                         last_rssi = time.time()
-                        try:
-                            self.rssi = await self.mooshimeter.peripheral.update_rssi()
-                            if self.verbose_mode:
-                                print(f"\n[DEBUG] RSSI updated: {self.rssi} dBm")
-                        except Exception as e:
-                            if self.verbose_mode:
-                                print(f"\n[DEBUG] RSSI update error: {e}")
+                        self.rssi_task = asyncio.create_task(self._refresh_rssi())
                     
                     # Keep-alive: send a command every 5 seconds to prevent timeout
                     if time.time() - last_keepalive >= 5:
@@ -797,6 +811,8 @@ class MooshimeterTerminal:
             self._restore_keyboard()
             
             # Cleanup
+            if self.rssi_task is not None:
+                self.rssi_task.cancel()
             if self.mooshimeter:
                 await self.mooshimeter.disconnect()
             print("Disconnected. Goodbye!")

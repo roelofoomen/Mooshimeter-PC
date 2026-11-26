@@ -136,7 +136,7 @@ class MooshimeterTerminal:
              'over_text': 'OPEN', 'beep': True},
         ]
         self.current_ch1_mode = 0
-        # False while CH1 is being reconfigured: samples in flight are from the old mode
+        # False while CH1 mode commands are being sent: samples in flight are from the old mode
         self.ch1_accepting = True
         
         # CH2 voltage ranges as (label, limit), read from the tree in configure_meter
@@ -317,25 +317,23 @@ class MooshimeterTerminal:
         mode = self.ch1_modes[self.current_ch1_mode]
         send = self.mooshimeter.send_command
         
-        # Stop sampling to reconfigure. Ignore CH1 samples until the meter
-        # confirms sampling restarted: ones in flight are from the old mode.
+        # Reconfigure while sampling, like the official apps: stopping and
+        # restarting sampling made the meter take 2-3 s to send a reading,
+        # versus 0.5 s without. The meter restarts its sample window on each
+        # change, so only samples already in flight are from the old mode:
+        # ignore CH1 samples until all writes have been acknowledged.
         self.ch1_accepting = False
         self.ch1_value = None
-        await send('SAMPLING:TRIGGER 0')
-        await asyncio.sleep(0.1)
-        
-        await send(f'CH1:MAPPING {self._tree_index("CH1:MAPPING:" + mode["mapping"])}')
-        if 'shared' in mode:
-            await send(f'SHARED {self._tree_index("SHARED:" + mode["shared"])}')
-            await asyncio.sleep(0.05)
-        if 'range' in mode:
-            await send(f'CH1:RANGE_I {mode["range"]}')
-        await send('CH1:ANALYSIS 0')  # 0 = MEAN
-        
-        # Restart sampling
-        await asyncio.sleep(0.1)
-        await send('SAMPLING:TRIGGER 2')
-        
+        try:
+            if 'shared' in mode:
+                await send(f'SHARED {self._tree_index("SHARED:" + mode["shared"])}')
+            await send(f'CH1:MAPPING {self._tree_index("CH1:MAPPING:" + mode["mapping"])}')
+            if 'range' in mode:
+                await send(f'CH1:RANGE_I {mode["range"]}')
+            await send('CH1:ANALYSIS 0')  # 0 = MEAN
+        finally:
+            self.ch1_accepting = True
+
         self.ch1_label = mode['name']
         self.ch1_unit = mode['unit']
         rng = self._ch1_range()
@@ -569,12 +567,6 @@ class MooshimeterTerminal:
         # Attach callbacks - attach BEFORE configuring channels
         meter.attach_callback('CH1:VALUE', ch1_callback)
         meter.attach_callback('CH2:VALUE', ch2_callback)
-        
-        def trigger_callback(meter, value):
-            # The meter echoes SAMPLING:TRIGGER writes; 2 = continuous sampling restarted
-            self.ch1_accepting = (value == 2)
-        meter.attach_callback('SAMPLING:TRIGGER', trigger_callback)
-        
         # Range lists come from the meter's own config tree
         for mode in self.ch1_modes:
             if 'range' in mode:
@@ -603,9 +595,10 @@ class MooshimeterTerminal:
         await meter.send_command(f'SAMPLING:DEPTH {depth_val}')
         self.sample_depth = depth_str
         
-        # CH1: the selected mode (Current at startup, kept across reconnects).
-        # This also starts continuous sampling.
+        # CH1: the selected mode (Current at startup, kept across reconnects)
         await self._apply_ch1_mode()
+
+        await meter.send_command('SAMPLING:TRIGGER 2')  # 2 = continuous
         
         if self.verbose_mode:
             print("Configuration complete!")

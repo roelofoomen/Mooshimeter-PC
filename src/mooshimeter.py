@@ -74,6 +74,10 @@ def build_initial_tree():
     return tree
 
 
+# The meter disconnects after 20 s without hearing from the host; the
+# official apps send PCB_VERSION every 10 s
+KEEPALIVE_INTERVAL = 10.0
+
 # Longest STR/BIN value we accept. The largest real ones are a CH1/CH2:BUF
 # sample buffer (256 samples x 3 bytes) and the config tree (~430 bytes).
 # After a lost packet the parser can misread a length; without a limit it
@@ -111,6 +115,12 @@ class Mooshimeter:
         self.peripheral = peripheral
         self.seq_n = -1  # Last received sequence number; -1 until the first packet
         self.send_seq_n = 0  # Sequence number for the next packet we send
+        # One write at a time: bleak (CoreBluetooth) tracks a single pending
+        # write per characteristic, so overlapping writes would hang
+        self._write_lock = asyncio.Lock()
+        self._keepalive_task = None
+        # Called with the exception if a keep-alive write fails
+        self.on_keepalive_error: Optional[Callable[[Exception], None]] = None
         self.aggregate = []
         self.verbose = False  # Can be set from outside for debug output
         # Set when the full config tree has been received and unpacked
@@ -158,7 +168,20 @@ class Mooshimeter:
     
     async def disconnect(self):
         """Disconnect from the Mooshimeter."""
+        if self._keepalive_task is not None:
+            self._keepalive_task.cancel()
+            self._keepalive_task = None
         await self.peripheral.disconnect()
+    
+    async def _keepalive(self):
+        """Send PCB_VERSION every KEEPALIVE_INTERVAL seconds while connected."""
+        while self.peripheral.connected:
+            await asyncio.sleep(KEEPALIVE_INTERVAL)
+            try:
+                await self.send_command('PCB_VERSION')
+            except Exception as e:
+                if self.on_keepalive_error:
+                    self.on_keepalive_error(e)
     
     def _handle_notification(self, data: bytes):
         """
@@ -344,16 +367,17 @@ class Mooshimeter:
         
         # Prefix a sequence number that counts up per packet, as the official
         # Android and iOS apps do, so the meter can tell packets apart
-        b = BytePack()
-        b.put(self.send_seq_n)
-        b.put(payload)
-        self.send_seq_n = (self.send_seq_n + 1) & 0xFF
-        
-        # Write to SERIN characteristic
-        await self.peripheral.write_characteristic(
-            MooshimeterUUIDs.METER_SERIN,
-            bytes(b.bytes)
-        )
+        async with self._write_lock:
+            b = BytePack()
+            b.put(self.send_seq_n)
+            b.put(payload)
+            self.send_seq_n = (self.send_seq_n + 1) & 0xFF
+            
+            # Write to SERIN characteristic
+            await self.peripheral.write_characteristic(
+                MooshimeterUUIDs.METER_SERIN,
+                bytes(b.bytes)
+            )
     
     async def load_tree(self, timeout: float = 5.0, attempts: int = 3):
         """Load full configuration tree from device."""
@@ -376,6 +400,9 @@ class Mooshimeter:
             raise RuntimeError("Cannot unlock meter: configuration tree CRC missing")
         await self.send_command(f'ADMIN:CRC32 {crc_node.value}')
         print("Meter unlocked")
+        # Like the official apps, keep the link alive from here on
+        if self._keepalive_task is None or self._keepalive_task.done():
+            self._keepalive_task = asyncio.create_task(self._keepalive())
     
     def attach_callback(self, node_path: str, callback: Optional[Callable] = None):
         """

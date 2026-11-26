@@ -481,6 +481,8 @@ class MooshimeterTerminal:
         self.rssi = peripheral.rssi
         self.mooshimeter = Mooshimeter(peripheral)
         self.mooshimeter.verbose = self.verbose_mode  # Enable verbose mode in mooshimeter
+        # The meter object sends the keep-alive itself; report failures here
+        self.mooshimeter.on_keepalive_error = lambda e: self.notify(f"Keep-alive failed: {e}", Colors.RED)
         await self.mooshimeter.connect()
         
         # Load configuration tree and unlock the meter
@@ -693,7 +695,7 @@ class MooshimeterTerminal:
             max_reconnect_attempts = 3
             # Periodic tasks are timed by the clock: a loop pass can take much
             # longer than 0.1 s (e.g. during a mode switch)
-            last_keepalive = last_rssi = last_debug = time.time()
+            last_rssi = last_debug = time.time()
 
             while self.running:
                 try:
@@ -756,21 +758,6 @@ class MooshimeterTerminal:
                     if time.time() - last_rssi >= RSSI_INTERVAL and (self.rssi_task is None or self.rssi_task.done()):
                         last_rssi = time.time()
                         self.rssi_task = asyncio.create_task(self._refresh_rssi())
-                    
-                    # Keep-alive: send a command every 5 seconds to prevent timeout
-                    if time.time() - last_keepalive >= 5:
-                        last_keepalive = time.time()
-                        try:
-                            # Send pcb_version command as keep-alive (same as original code)
-                            # Note: command must be lowercase to match tree
-                            await self.mooshimeter.send_command('pcb_version')
-                            if self.verbose_mode:
-                                print(f"\n[DEBUG] Keep-alive sent at {uptime:.1f}s")
-                        except Exception as e:
-                            self.notify(f"Keep-alive failed after {uptime:.1f}s: {e}", Colors.RED)
-                            if self.verbose_mode:
-                                import traceback
-                                traceback.print_exc()
                     
                     # Check if connection is still alive (samples incrementing)
                     silent_for = time.time() - self.last_sample_time

@@ -133,6 +133,49 @@ class SendTests(MeterTestCase):
         trigger = self.code('SAMPLING:TRIGGER')
         self.assertEqual(self.peripheral.writes[0][1:], bytes([trigger | 0x80, 2]))
 
+    def test_writes_never_overlap(self):
+        # bleak on macOS hangs if two writes to one characteristic overlap
+        in_flight = []
+
+        async def slow_write(uuid, data, response=True):
+            in_flight.append(data)
+            self.assertEqual(len(in_flight), 1, 'overlapping writes')
+            await asyncio.sleep(0.01)
+            in_flight.remove(data)
+            self.peripheral.writes.append(bytes(data))
+        self.peripheral.write_characteristic = slow_write
+
+        async def send_concurrently():
+            await asyncio.gather(*(self.meter.send_command('PCB_VERSION') for _ in range(5)))
+        self.loop.run_until_complete(send_concurrently())
+        self.assertEqual([w[0] for w in self.peripheral.writes], [0, 1, 2, 3, 4])
+
+    def test_keepalive_runs_after_unlock_and_stops_on_disconnect(self):
+        import src.mooshimeter as mooshimeter_module
+        self.peripheral.connected = True
+
+        async def disconnect():
+            self.peripheral.connected = False
+        self.peripheral.disconnect = disconnect
+
+        async def run():
+            original = mooshimeter_module.KEEPALIVE_INTERVAL
+            mooshimeter_module.KEEPALIVE_INTERVAL = 0.01
+            try:
+                await self.meter.unlock()
+                await asyncio.sleep(0.035)
+                await self.meter.disconnect()
+                sent = len(self.peripheral.writes)
+                await asyncio.sleep(0.03)
+                return sent
+            finally:
+                mooshimeter_module.KEEPALIVE_INTERVAL = original
+        sent = self.loop.run_until_complete(run())
+        pcb = self.code('PCB_VERSION')
+        keepalives = [w for w in self.peripheral.writes if w[1:] == bytes([pcb])]
+        self.assertGreaterEqual(len(keepalives), 2)
+        self.assertEqual(len(self.peripheral.writes), sent, 'keep-alive kept running after disconnect')
+
     def test_chooser_accepts_child_name(self):
         async def send():
             await self.meter.send_command('SHARED RESISTANCE')

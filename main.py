@@ -168,7 +168,7 @@ class MooshimeterTerminal:
         
         # Continuity beep state
         self.last_beep_time = 0
-        self.beep_threshold = 0.5  # Voltage threshold for continuity beep in diode mode
+        self.beep_threshold = 0.1  # Below this the probes are shorted (same as the official apps)
     
     def _setup_keyboard(self):
         """Setup non-blocking keyboard input based on platform."""

@@ -1,0 +1,138 @@
+"""Offline tests for the Mooshimeter protocol code.
+
+Uses a config tree captured from a real meter (fixtures/tree.bin).
+Run with: python -m unittest discover tests
+"""
+import asyncio
+import os
+import struct
+import unittest
+
+from src.mooshimeter import Mooshimeter
+
+FIXTURE = os.path.join(os.path.dirname(__file__), 'fixtures', 'tree.bin')
+
+
+class FakePeripheral:
+    """Records writes instead of sending them over BLE."""
+
+    def __init__(self):
+        self.writes = []
+
+    async def write_characteristic(self, uuid, data, response=True):
+        self.writes.append(bytes(data))
+
+
+def flt(value):
+    return list(struct.pack('<f', value))
+
+
+class MeterTestCase(unittest.TestCase):
+    def setUp(self):
+        self.loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self.loop)
+        self.peripheral = FakePeripheral()
+        self.meter = Mooshimeter(self.peripheral)
+        with open(FIXTURE, 'rb') as f:
+            tree_bytes = list(f.read())
+        self.meter.tree.get_node_at_longname('ADMIN:TREE').notification_handler(self.meter, tree_bytes)
+        self.ch1 = self.code('CH1:VALUE')
+        self.values = []
+        self.meter.attach_callback('CH1:VALUE', lambda m, v: self.values.append(round(v, 4)))
+        self.seq = 0
+
+    def tearDown(self):
+        self.loop.close()
+        asyncio.set_event_loop(None)
+
+    def code(self, longname):
+        return self.meter.tree.get_node_at_longname(longname).code
+
+    def packet(self, payload, seq=None):
+        """Feed one SEROUT notification; the sequence byte counts up by default."""
+        if seq is None:
+            seq = self.seq
+        self.seq = (seq + 1) & 0xFF
+        self.meter._handle_notification(bytearray([seq] + payload))
+
+
+class TreeTests(MeterTestCase):
+    def test_tree_loaded_event_and_crc(self):
+        self.assertTrue(self.meter.tree_loaded.is_set())
+        self.assertIsNotNone(self.meter.tree.get_node_at_longname('ADMIN:CRC32').value)
+
+    def test_expected_nodes(self):
+        for name in ['CH1:MAPPING:CURRENT', 'CH2:MAPPING:VOLTAGE', 'SHARED:RESISTANCE',
+                     'SHARED:DIODE', 'SAMPLING:TRIGGER', 'PCB_VERSION']:
+            self.assertIsNotNone(self.meter.tree.get_node_at_longname(name), name)
+
+
+class ParserTests(MeterTestCase):
+    def test_value_split_across_packets(self):
+        v = flt(1.5)
+        self.packet([self.ch1] + v[:2])
+        self.packet(v[2:])
+        self.assertEqual(self.values, [1.5])
+
+    def test_unknown_shortcode_does_not_block_later_values(self):
+        self.packet([0x7E, 1, 2, 3])  # not a valid shortcode
+        self.packet([self.ch1] + flt(2.0))
+        self.assertEqual(self.values, [2.0])
+
+    def test_zero_length_string_does_not_swallow_buffer(self):
+        name = self.code('NAME')
+        self.packet([name, 0, 0, self.ch1] + flt(3.0))
+        self.assertEqual(self.values, [3.0])
+
+    def test_misread_long_length_does_not_stall_parser(self):
+        # After a lost packet, a byte can be misread as NAME's shortcode with
+        # a huge length; the parser must not wait for 61440 bytes
+        name = self.code('NAME')
+        self.packet([name, 0x00, 0xF0, 1, 2, 3], seq=40)
+        self.packet([self.ch1] + flt(4.0))
+        self.assertEqual(self.values, [4.0])
+
+    def test_failing_handler_does_not_block_parser(self):
+        calls = []
+
+        def handler(m, v):
+            calls.append(v)
+            if len(calls) == 1:
+                raise ValueError('boom')
+        self.meter.attach_callback('CH1:VALUE', handler)
+        self.packet([self.ch1] + flt(1.0) + [self.ch1] + flt(2.0))
+        self.assertEqual([round(c, 4) for c in calls], [1.0, 2.0])
+        self.assertEqual(self.meter.aggregate, [])
+
+    def test_sequence_jump_drops_partial_message(self):
+        v = flt(1.5)
+        self.packet([self.ch1] + v[:2], seq=10)
+        self.packet([self.ch1] + v, seq=12)  # 11 was lost
+        self.assertEqual(self.values, [1.5])
+
+    def test_sequence_jump_right_after_wrap_to_zero(self):
+        v = flt(1.5)
+        self.packet([self.ch1] + v[:2], seq=255)
+        self.packet(v[2:] + [self.ch1] + v[:1], seq=0)
+        self.packet([self.ch1] + v, seq=2)  # 1 was lost
+        self.assertEqual(self.values, [1.5, 1.5])
+
+
+class SendTests(MeterTestCase):
+    def test_send_sequence_counts_up_and_wraps(self):
+        async def send_many():
+            for _ in range(258):
+                await self.meter.send_command('SAMPLING:TRIGGER 2')
+        self.loop.run_until_complete(send_many())
+        seqs = [w[0] for w in self.peripheral.writes]
+        self.assertEqual(seqs[:3], [0, 1, 2])
+        self.assertEqual(seqs[255:], [255, 0, 1])
+
+    def test_write_command_encoding(self):
+        self.loop.run_until_complete(self.meter.send_command('SAMPLING:TRIGGER 2'))
+        trigger = self.code('SAMPLING:TRIGGER')
+        self.assertEqual(self.peripheral.writes[0][1:], bytes([trigger | 0x80, 2]))
+
+
+if __name__ == '__main__':
+    unittest.main()

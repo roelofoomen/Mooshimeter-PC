@@ -74,6 +74,30 @@ def build_initial_tree():
     return tree
 
 
+# Longest STR/BIN value we accept. The largest real ones are a CH1/CH2:BUF
+# sample buffer (256 samples x 3 bytes) and the config tree (~430 bytes).
+# After a lost packet the parser can misread a length; without a limit it
+# would wait for up to 65535 bytes that never come, freezing all readings.
+_MAX_LENGTH = {
+    NodeType.VAL_STR: 256,
+    NodeType.VAL_BIN: 1024,
+}
+
+# Sentinel for node types that carry no value
+_NO_VALUE = object()
+
+# (size in bytes, signed) for integer-valued node types
+_INT_FORMATS = {
+    NodeType.CHOOSER: (1, False),
+    NodeType.VAL_U8: (1, False),
+    NodeType.VAL_U16: (2, False),
+    NodeType.VAL_U32: (4, False),
+    NodeType.VAL_S8: (1, True),
+    NodeType.VAL_S16: (2, True),
+    NodeType.VAL_S32: (4, True),
+}
+
+
 class Mooshimeter:
     """Mooshimeter DMM device interface."""
     
@@ -85,7 +109,7 @@ class Mooshimeter:
             peripheral: Connected BLE peripheral
         """
         self.peripheral = peripheral
-        self.seq_n = 0
+        self.seq_n = -1  # -1 until the first packet arrives
         self.aggregate = []
         self.verbose = False  # Can be set from outside for debug output
         
@@ -147,9 +171,11 @@ class Mooshimeter:
             seq_n = b.get(1) & 0xFF
             
             # Check sequence number
-            if self.seq_n != 0 and seq_n != (self.seq_n + 1) % 0x100:
+            if self.seq_n != -1 and seq_n != (self.seq_n + 1) % 0x100:
                 if self.verbose:
-                    print(f"[DEBUG] Sequence jump: {self.seq_n} -> {seq_n}")
+                    print(f"[DEBUG] Sequence jump: {self.seq_n} -> {seq_n}, dropping partial data")
+                # A packet was lost; any partial message is now corrupt
+                self.aggregate = []
             
             self.seq_n = seq_n
             
@@ -168,74 +194,67 @@ class Mooshimeter:
             traceback.print_exc()
     
     def _interpret_aggregate(self):
-        """Interpret aggregated message data."""
+        """Interpret aggregated message data.
+
+        Each message is a shortcode followed by a value whose size depends on
+        the node type. A message is decoded completely and its bytes consumed
+        before its handler runs, so a failing handler can't leave its bytes
+        stuck in the buffer.
+        """
         while len(self.aggregate) > 0:
+            b = BytePack(self.aggregate)
             try:
-                b = BytePack(self.aggregate)
-                shortcode = b.get()
-                
-                try:
-                    node = self.code_list[shortcode]
-                except KeyError:
+                node = self.code_list.get(b.get())
+                if node is None:
+                    # Unknown message length, so resync by dropping everything
                     if self.verbose:
-                        print(f'Received unrecognized shortcode: {shortcode}')
+                        print(f'Received unrecognized shortcode: {self.aggregate[0]}, dropping buffer')
+                    self.aggregate = []
                     return
-                
-                # Handle different node types
-                if node.ntype == NodeType.PLAIN:
-                    pass  # No data
-                elif node.ntype == NodeType.CHOOSER:
-                    value = b.get(1)
-                    node.notification_handler(self, value)
-                elif node.ntype == NodeType.LINK:
-                    pass  # No data
-                elif node.ntype == NodeType.VAL_U8:
-                    value = b.get(1)
-                    node.notification_handler(self, value)
-                elif node.ntype == NodeType.VAL_U16:
-                    value = b.get(2)
-                    node.notification_handler(self, value)
-                elif node.ntype == NodeType.VAL_U32:
-                    value = b.get(4)
-                    node.notification_handler(self, value)
-                elif node.ntype == NodeType.VAL_S8:
-                    value = b.get(1, signed=True)
-                    node.notification_handler(self, value)
-                elif node.ntype == NodeType.VAL_S16:
-                    value = b.get(2, signed=True)
-                    node.notification_handler(self, value)
-                elif node.ntype == NodeType.VAL_S32:
-                    value = b.get(4, signed=True)
-                    node.notification_handler(self, value)
-                elif node.ntype == NodeType.VAL_STR:
-                    expecting_bytes = b.get(2)
-                    if b.get_bytes_remaining() < expecting_bytes:
-                        return  # Wait for more data
-                    value = b.get_bytes(expecting_bytes)
-                    node.notification_handler(self, value)
-                elif node.ntype == NodeType.VAL_BIN:
-                    expecting_bytes = b.get(2)
-                    if b.get_bytes_remaining() < expecting_bytes:
-                        return  # Wait for more data
-                    value = b.get_bytes(expecting_bytes)
-                    node.notification_handler(self, value)
-                elif node.ntype == NodeType.VAL_FLT:
-                    value = b.get(4, t=float)
-                    node.notification_handler(self, value)
-                
-                # Remove processed bytes from aggregate
-                self.aggregate = self.aggregate[b.i:]
-                
+                value = self._decode_value(node, b)
             except UnderflowException:
-                # Packet split across multiple BLE events, wait for more data
-                return
+                return  # Message split across BLE packets; wait for more data
             except Exception as e:
-                # Debug: Print any errors during interpretation
+                # Undecodable data: drop it all, or every later notification
+                # would fail on the same bytes
                 if self.verbose:
-                    print(f"Error interpreting data: {e}")
+                    print(f"Error interpreting data: {e}, dropping buffer")
+                self.aggregate = []
+                return
+            
+            self.aggregate = self.aggregate[b.i:]
+            if value is _NO_VALUE:
+                continue
+            try:
+                node.notification_handler(self, value)
+            except Exception as e:
+                if self.verbose:
+                    print(f"Error in handler for {node.get_long_name(sep=':')}: {e}")
                     import traceback
                     traceback.print_exc()
-                return
+    
+    @staticmethod
+    def _decode_value(node, b: BytePack):
+        """Read one value of the node's type from b.
+
+        Raises UnderflowException if the message isn't complete yet.
+        """
+        if node.ntype in (NodeType.PLAIN, NodeType.LINK):
+            return _NO_VALUE
+        if node.ntype in _INT_FORMATS:
+            size, signed = _INT_FORMATS[node.ntype]
+            return b.get(size, signed=signed)
+        if node.ntype == NodeType.VAL_FLT:
+            return b.get(4, t=float)
+        if node.ntype in (NodeType.VAL_STR, NodeType.VAL_BIN):
+            length = b.get(2)
+            if length > _MAX_LENGTH[node.ntype]:
+                raise ValueError(f"Implausible {node.ntype} length {length}, probably a misread")
+            if b.get_bytes_remaining() < length:
+                raise UnderflowException()
+            # get_bytes(0) means "all remaining", so handle empty values explicitly
+            return b.get_bytes(length) if length else []
+        raise ValueError(f"Unknown node type {node.ntype}")
     
     async def send_command(self, cmd: str):
         """

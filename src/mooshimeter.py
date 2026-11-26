@@ -112,6 +112,8 @@ class Mooshimeter:
         self.seq_n = -1  # -1 until the first packet arrives
         self.aggregate = []
         self.verbose = False  # Can be set from outside for debug output
+        # Set when the full config tree has been received and unpacked
+        self.tree_loaded = asyncio.Event()
         
         # Initial tree (will be expanded when we load from device)
         self.tree = build_initial_tree()
@@ -129,6 +131,7 @@ class Mooshimeter:
                 if crc_node:
                     crc_node.value = binascii.crc32(payload_bytes) & 0xFFFFFFFF
                 print("Configuration tree loaded")
+                meter.tree_loaded.set()
             
             node.notification_handler = expand_received_tree
         
@@ -266,8 +269,7 @@ class Mooshimeter:
         if not isinstance(cmd, str):
             return
         
-        # Debug log for resistance commands
-        if 'RESISTANCE' in cmd:
+        if self.verbose:
             print(f"[DEBUG] send_command called with: {cmd}")
         
         # Parse command and payload
@@ -279,7 +281,7 @@ class Mooshimeter:
         
         node = self.tree.get_node_at_longname(node_str)
         if node is None:
-            if self.verbose or 'RESISTANCE' in node_str:
+            if self.verbose:
                 print(f'[ERROR] Node {node_str} not found in config tree!')
             return
         
@@ -322,10 +324,6 @@ class Mooshimeter:
             elif node.ntype == NodeType.VAL_FLT:
                 b.put(float(payload_str))
         
-        # Debug logging for resistance range changes
-        if self.verbose and 'RESISTANCE' in node_str:
-            print(f"[DEBUG] Sending command: {cmd} (node code: {node.code}, payload: {payload_str})")
-        
         # Send command
         await self._send_to_meter(b.bytes)
     
@@ -350,20 +348,27 @@ class Mooshimeter:
             bytes(b.bytes)
         )
     
-    async def load_tree(self):
+    async def load_tree(self, timeout: float = 5.0, attempts: int = 3):
         """Load full configuration tree from device."""
         print("Loading configuration tree...")
-        await self.send_command('ADMIN:TREE')
-        # Wait for tree to load and be processed
-        await asyncio.sleep(2.0)
-        # Tree loaded message is printed in notification handler
+        self.tree_loaded.clear()
+        for attempt in range(1, attempts + 1):
+            await self.send_command('ADMIN:TREE')
+            try:
+                await asyncio.wait_for(self.tree_loaded.wait(), timeout)
+                return
+            except asyncio.TimeoutError:
+                print(f"Configuration tree not received (attempt {attempt}/{attempts})")
+                self.aggregate = []
+        raise RuntimeError("Configuration tree not received from meter")
     
     async def unlock(self):
         """Unlock the meter by writing correct CRC32."""
         crc_node = self.tree.get_node_at_longname('ADMIN:CRC32')
-        if crc_node and crc_node.value is not None:
-            await self.send_command(f'ADMIN:CRC32 {crc_node.value}')
-            print("Meter unlocked")
+        if crc_node is None or crc_node.value is None:
+            raise RuntimeError("Cannot unlock meter: configuration tree CRC missing")
+        await self.send_command(f'ADMIN:CRC32 {crc_node.value}')
+        print("Meter unlocked")
     
     def attach_callback(self, node_path: str, callback: Optional[Callable] = None):
         """
@@ -375,8 +380,7 @@ class Mooshimeter:
         """
         node = self.tree.get_node_at_longname(node_path)
         if node is None:
-            if self.verbose:
-                print(f'Could not find node at {node_path}')
+            print(f'[ERROR] Could not find node at {node_path}; its readings will not update')
             return
         
         if callback is None:

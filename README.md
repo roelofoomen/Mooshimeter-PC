@@ -85,8 +85,10 @@ The display shows current ranges in brackets:
 ```
 
 **Overload Indicators:**
-- **OPEN**: Resistance exceeds current range (increase range with **S**)
-- **OVER**: Current or voltage exceeds measurement range
+- **OVER**: The reading exceeds the selected range. For resistance, press **S** for a higher range
+- **OPEN**: Nothing connected (or more than about 11 MΩ) on the highest resistance range, or open probes in diode mode
+
+Values are shown in the range's unit, e.g. `4.7002 kΩ` on the 10kΩ range.
 
 ### Data Logging
 

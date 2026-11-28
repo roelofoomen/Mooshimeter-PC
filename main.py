@@ -95,12 +95,18 @@ REJECTS_BEFORE_BLANK = 3
 OVER_RANGE_FACTOR = 1.32
 
 
-def format_range(limit: float, unit: str) -> str:
-    """Range label like '10kΩ' or '600V' from a full-scale value."""
+def si_prefix(limit: float):
+    """(prefix, factor) for showing a range with this full-scale value: 'k' for 10kΩ."""
     for factor, prefix in ((1e6, 'M'), (1e3, 'k')):
         if limit >= factor:
-            return f"{limit / factor:g}{prefix}{unit}"
-    return f"{limit:g}{unit}"
+            return prefix, factor
+    return '', 1.0
+
+
+def format_range(limit: float, unit: str) -> str:
+    """Range label like '10kΩ' or '600V' from a full-scale value."""
+    prefix, factor = si_prefix(limit)
+    return f"{limit / factor:g}{prefix}{unit}"
 
 
 class MooshimeterTerminal:
@@ -139,8 +145,12 @@ class MooshimeterTerminal:
         # no range label or over-range check.
         self.ch1_modes = [
             {'name': 'Current', 'unit': 'A', 'mapping': 'CURRENT', 'range': 0},
+            # With open probes the meter reports a clipped value from 1.255x the
+            # range (1kΩ: 1255.08, 1MΩ: 1.264M), below the general 1.32x cutoff,
+            # so resistance uses 1.1x (the official apps' autorange-up point).
+            # 'over_text' shows on the top range; lower ranges show OVER.
             {'name': 'Resistance', 'unit': 'Ω', 'mapping': 'SHARED', 'shared': 'RESISTANCE',
-             'range': 1, 'over_text': 'OPEN'},  # Start on 10kΩ
+             'range': 1, 'over_text': 'OPEN', 'over_factor': 1.1},  # Start on 10kΩ
             # Diode has a single range (1.2 V); setting it explicitly keeps the meter
             # from staying on a resistance range index that DIODE doesn't have
             {'name': 'Diode', 'unit': 'V', 'mapping': 'SHARED', 'shared': 'DIODE', 'range': 0,
@@ -675,15 +685,19 @@ class MooshimeterTerminal:
         await asyncio.sleep(0.5)
     
     @staticmethod
-    def _format_reading(value, limit, over_text, color):
-        """Fixed-width reading: the value, '---' if none, or over_text past the range limit."""
+    def _format_reading(value, limit, unit, color, over_text='OVER', over_factor=OVER_RANGE_FACTOR):
+        """Fixed-width reading and its unit, e.g. ('    1.2642', 'MΩ').
+
+        The value is scaled to the range's prefix so it always fits the
+        column; '---' if there's no value, over_text past over_factor x the
+        range limit.
+        """
+        prefix, factor = si_prefix(limit) if limit is not None else ('', 1.0)
         if value is None:
-            return f"   {Colors.BOLD}---{Colors.RESET}    "
-        # Same cutoff as the official apps: 1.2 x (1.1 x range); the meter
-        # measures accurately somewhat past the nominal range
-        if limit is not None and abs(value) > OVER_RANGE_FACTOR * limit:
-            return f"{Colors.BOLD}{Colors.RED}{over_text:^10s}{Colors.RESET}"
-        return f"{Colors.BOLD}{color}{value:>10.4f}{Colors.RESET}"
+            return f"   {Colors.BOLD}---{Colors.RESET}    ", prefix + unit
+        if limit is not None and abs(value) > over_factor * limit:
+            return f"{Colors.BOLD}{Colors.RED}{over_text:^10s}{Colors.RESET}", prefix + unit
+        return f"{Colors.BOLD}{color}{value / factor:>10.4f}{Colors.RESET}", prefix + unit
     
     def display_readings(self):
         """Display current readings in DMM-style with in-place updates."""
@@ -692,10 +706,16 @@ class MooshimeterTerminal:
             self.status_tag = None
         ch1_mode = self.ch1_modes[self.current_ch1_mode]
         ch1_rng = self._ch1_range()
-        ch1_str = self._format_reading(self.ch1_value, ch1_rng[1] if ch1_rng else None,
-                                       ch1_mode.get('over_text', 'OVER'), Colors.CYAN)
+        # Past the top range the mode's own text (e.g. OPEN); below it just
+        # OVER, since a higher range may measure it
+        on_top_range = ch1_mode.get('range', 0) == len(ch1_mode.get('ranges', [None])) - 1
+        ch1_str, ch1_unit = self._format_reading(
+            self.ch1_value, ch1_rng[1] if ch1_rng else None, self.ch1_unit, Colors.CYAN,
+            over_text=ch1_mode.get('over_text', 'OVER') if on_top_range else 'OVER',
+            over_factor=ch1_mode.get('over_factor', OVER_RANGE_FACTOR))
         ch2_rng = self.ch2_ranges[self.current_voltage_range_idx] if self.ch2_ranges else None
-        ch2_str = self._format_reading(self.ch2_value, ch2_rng[1] if ch2_rng else None, 'OVER', Colors.GREEN)
+        ch2_str, ch2_unit = self._format_reading(
+            self.ch2_value, ch2_rng[1] if ch2_rng else None, self.ch2_unit, Colors.GREEN)
         
         # Without live RSSI reads (bleak only has them on macOS) the value is from the scan
         peripheral = self.mooshimeter.peripheral if self.mooshimeter else None
@@ -718,9 +738,9 @@ class MooshimeterTerminal:
 {'='*60}
 
 ┌────────────────────────────────────────────────────────────┐
-│  {Colors.DIM}CH1{Colors.RESET} {Colors.YELLOW}{self.ch1_label:10s}{Colors.RESET}:  {ch1_str} {Colors.YELLOW}{self.ch1_unit:4s}{Colors.RESET}{ch1_range_str:12s}              │
+│  {Colors.DIM}CH1{Colors.RESET} {Colors.YELLOW}{self.ch1_label:10s}{Colors.RESET}:  {ch1_str} {Colors.YELLOW}{ch1_unit:4s}{Colors.RESET}{ch1_range_str:12s}              │
 ├────────────────────────────────────────────────────────────┤
-│  {Colors.DIM}CH2{Colors.RESET} {Colors.YELLOW}{self.ch2_label:10s}{Colors.RESET}:  {ch2_str} {Colors.YELLOW}{self.ch2_unit:4s}{Colors.RESET}{ch2_range_str:12s}              │
+│  {Colors.DIM}CH2{Colors.RESET} {Colors.YELLOW}{self.ch2_label:10s}{Colors.RESET}:  {ch2_str} {Colors.YELLOW}{ch2_unit:4s}{Colors.RESET}{ch2_range_str:12s}              │
 └────────────────────────────────────────────────────────────┘
   RSSI: {Colors.CYAN}{self.rssi:4d} dBm{Colors.RESET}{rssi_note}  Samples: {Colors.MAGENTA}{self.sample_count:6d}{Colors.RESET}
   Rate: {self.sample_rate:8s}  Depth: {self.sample_depth:4s}

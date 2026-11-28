@@ -58,9 +58,8 @@ class Colors:
     DIM = '\033[2m'
     RESET = '\033[0m'
 
-from src.ble_adapter import BLEAdapter, BLEPeripheral
+from src.ble_adapter import BLEAdapter
 from src.mooshimeter import Mooshimeter, MooshimeterUUIDs
-from src.uuid_utils import UUID
 
 
 def plausible(value) -> bool:
@@ -127,7 +126,7 @@ class MooshimeterTerminal:
         # 'range' is the selected index into that list; modes without it have
         # no range label or over-range check.
         self.ch1_modes = [
-            {'name': 'Current', 'unit': 'A', 'mapping': 'CURRENT', 'range': 0, 'over_text': 'OVER'},
+            {'name': 'Current', 'unit': 'A', 'mapping': 'CURRENT', 'range': 0},
             {'name': 'Resistance', 'unit': 'Ω', 'mapping': 'SHARED', 'shared': 'RESISTANCE',
              'range': 1, 'over_text': 'OPEN'},  # Start on 10kΩ
             # Diode has a single range (1.2 V); setting it explicitly keeps the meter
@@ -148,13 +147,11 @@ class MooshimeterTerminal:
         self.ch1_rejected = 0  # Implausible values in a row, see REJECTS_BEFORE_BLANK
         self.ch1_label = "CH1"
         self.ch1_unit = ""
-        self.ch1_range = ""
         
         self.ch2_value = None
         self.ch2_rejected = 0
         self.ch2_label = "CH2"
         self.ch2_unit = ""
-        self.ch2_range = ""
         
         self.sample_rate = "Unknown"
         self.sample_depth = "Unknown"
@@ -188,7 +185,6 @@ class MooshimeterTerminal:
                 tty.setcbreak(sys.stdin.fileno())
             except (termios.error, OSError) as e:
                 print(f"Could not set up keyboard input ({e}): keyboard controls disabled, press Ctrl-C to quit")
-                self.old_terminal_settings = None
                 return
             self.keyboard_method = 'termios'
             if self.verbose_mode:
@@ -209,7 +205,7 @@ class MooshimeterTerminal:
     
     def _restore_keyboard(self):
         """Restore terminal settings on exit."""
-        if self.keyboard_method == 'termios' and self.old_terminal_settings is not None:
+        if self.keyboard_method == 'termios':
             try:
                 import termios
                 termios.tcsetattr(sys.stdin, termios.TCSADRAIN, self.old_terminal_settings)
@@ -298,9 +294,10 @@ class MooshimeterTerminal:
             self.status_message = ""
             self.status_tag = None
     
-    def _tree_index(self, longname: str) -> int:
-        """Chooser index of a config tree node, e.g. 'SHARED:RESISTANCE' -> 1."""
-        return self.mooshimeter.tree.get_node_at_longname(longname).get_index()
+    @staticmethod
+    def _mode_node(mode) -> str:
+        """Config tree node a CH1 mode's ranges live under."""
+        return f"SHARED:{mode['shared']}" if 'shared' in mode else f"CH1:MAPPING:{mode['mapping']}"
     
     def _tree_ranges(self, longname: str, unit: str) -> list:
         """(label, limit) for each range child of a config tree node."""
@@ -326,8 +323,8 @@ class MooshimeterTerminal:
         self.ch1_value = None
         try:
             if 'shared' in mode:
-                await send(f'SHARED {self._tree_index("SHARED:" + mode["shared"])}')
-            await send(f'CH1:MAPPING {self._tree_index("CH1:MAPPING:" + mode["mapping"])}')
+                await send(f"SHARED {mode['shared']}")
+            await send(f"CH1:MAPPING {mode['mapping']}")
             if 'range' in mode:
                 await send(f'CH1:RANGE_I {mode["range"]}')
             await send('CH1:ANALYSIS 0')  # 0 = MEAN
@@ -336,63 +333,45 @@ class MooshimeterTerminal:
 
         self.ch1_label = mode['name']
         self.ch1_unit = mode['unit']
-        rng = self._ch1_range()
-        self.ch1_range = rng[0] if rng else ''
     
     async def process_keyboard_input(self):
         """Process keyboard commands."""
         key = self.check_keyboard()
         if key:
             
-            if key == 'R':
-                # Cycle sample rate UP
-                self.current_rate_idx = (self.current_rate_idx + 1) % len(self.rate_options)
+            # Upper case cycles up, lower case down
+            step = 1 if key.isupper() else -1
+            
+            if key in ('R', 'r'):
+                # Cycle sample rate
+                self.current_rate_idx = (self.current_rate_idx + step) % len(self.rate_options)
                 rate_val, rate_str = self.rate_options[self.current_rate_idx]
                 await self.mooshimeter.send_command(f'SAMPLING:RATE {rate_val}')
                 self.sample_rate = f"{rate_str} Hz"
             
-            elif key == 'r':
-                # Cycle sample rate DOWN
-                self.current_rate_idx = (self.current_rate_idx - 1) % len(self.rate_options)
-                rate_val, rate_str = self.rate_options[self.current_rate_idx]
-                await self.mooshimeter.send_command(f'SAMPLING:RATE {rate_val}')
-                self.sample_rate = f"{rate_str} Hz"
-            
-            elif key == 'D':
-                # Cycle sample depth UP
-                self.current_depth_idx = (self.current_depth_idx + 1) % len(self.depth_options)
-                depth_val, depth_str = self.depth_options[self.current_depth_idx]
-                await self.mooshimeter.send_command(f'SAMPLING:DEPTH {depth_val}')
-                self.sample_depth = depth_str
-            
-            elif key == 'd':
-                # Cycle sample depth DOWN
-                self.current_depth_idx = (self.current_depth_idx - 1) % len(self.depth_options)
+            elif key in ('D', 'd'):
+                # Cycle sample depth
+                self.current_depth_idx = (self.current_depth_idx + step) % len(self.depth_options)
                 depth_val, depth_str = self.depth_options[self.current_depth_idx]
                 await self.mooshimeter.send_command(f'SAMPLING:DEPTH {depth_val}')
                 self.sample_depth = depth_str
             
             elif key in ('M', 'm'):
-                # Cycle CH1 mode up (M) or down (m)
-                step = 1 if key == 'M' else -1
+                # Cycle CH1 mode
                 self.current_ch1_mode = (self.current_ch1_mode + step) % len(self.ch1_modes)
                 await self._apply_ch1_mode()
             
             elif key in ('S', 's'):
-                # Cycle CH1 range up (S) or down (s)
+                # Cycle CH1 range
                 mode = self.ch1_modes[self.current_ch1_mode]
                 if len(mode.get('ranges', [])) > 1:
-                    step = 1 if key == 'S' else -1
                     mode['range'] = (mode['range'] + step) % len(mode['ranges'])
                     await self.mooshimeter.send_command(f'CH1:RANGE_I {mode["range"]}')
-                    self.ch1_range = self._ch1_range()[0]
             
             elif key in ('V', 'v'):
-                # Cycle CH2 voltage range up (V) or down (v)
-                step = 1 if key == 'V' else -1
+                # Cycle CH2 voltage range
                 self.current_voltage_range_idx = (self.current_voltage_range_idx + step) % len(self.ch2_ranges)
                 await self.mooshimeter.send_command(f'CH2:RANGE_I {self.current_voltage_range_idx}')
-                self.ch2_range = self.ch2_ranges[self.current_voltage_range_idx][0]
             
             elif key == 'L':
                 # Start logging
@@ -570,20 +549,18 @@ class MooshimeterTerminal:
         # Range lists come from the meter's own config tree
         for mode in self.ch1_modes:
             if 'range' in mode:
-                parent = f"SHARED:{mode['shared']}" if 'shared' in mode else f"CH1:MAPPING:{mode['mapping']}"
-                mode['ranges'] = self._tree_ranges(parent, mode['unit'])
+                mode['ranges'] = self._tree_ranges(self._mode_node(mode), mode['unit'])
         self.ch2_ranges = self._tree_ranges('CH2:MAPPING:VOLTAGE', 'V')
         
         if self.verbose_mode:
             print("Callbacks attached")
         
         # CH2: Voltage
-        await meter.send_command(f'CH2:MAPPING {self._tree_index("CH2:MAPPING:VOLTAGE")}')
+        await meter.send_command('CH2:MAPPING VOLTAGE')
         await meter.send_command(f'CH2:RANGE_I {self.current_voltage_range_idx}')
         await meter.send_command('CH2:ANALYSIS 0')  # 0=MEAN (continuous)
         self.ch2_label = "Voltage"
         self.ch2_unit = "V"
-        self.ch2_range = self.ch2_ranges[self.current_voltage_range_idx][0]
         
         # Sample rate and depth: 125 Hz and 32 samples at startup, and
         # whatever was selected with R/D when reconfiguring after a reconnect
@@ -625,12 +602,12 @@ class MooshimeterTerminal:
         ch1_rng = self._ch1_range()
         ch1_str = self._format_reading(self.ch1_value, ch1_rng[1] if ch1_rng else None,
                                        ch1_mode.get('over_text', 'OVER'), Colors.CYAN)
-        ch2_limit = self.ch2_ranges[self.current_voltage_range_idx][1] if self.ch2_ranges else None
-        ch2_str = self._format_reading(self.ch2_value, ch2_limit, 'OVER', Colors.GREEN)
+        ch2_rng = self.ch2_ranges[self.current_voltage_range_idx] if self.ch2_ranges else None
+        ch2_str = self._format_reading(self.ch2_value, ch2_rng[1] if ch2_rng else None, 'OVER', Colors.GREEN)
         
-        # Add range info if available
-        ch1_range_str = f" [{self.ch1_range}]" if self.ch1_range else ""
-        ch2_range_str = f" [{self.ch2_range}]" if self.ch2_range else ""
+        # Range labels, e.g. " [10kΩ]"
+        ch1_range_str = f" [{ch1_rng[0]}]" if ch1_rng else ""
+        ch2_range_str = f" [{ch2_rng[0]}]" if ch2_rng else ""
         
         # Recording indicator with ANSI clear-to-end-of-line to ensure old text is erased
         if self.logging_enabled:
@@ -692,28 +669,27 @@ class MooshimeterTerminal:
             # Main display loop
             print("\nStarting measurements...\n")
             
-            loop_counter = 0
             stall_warned = False
             self.last_sample_time = time.time()
             reconnect_attempts = 0
             max_reconnect_attempts = 3
-            rssi_check_counter = 0
-            
+            # Periodic tasks are timed by the clock: a loop pass can take much
+            # longer than 0.1 s (e.g. during a mode switch)
+            last_keepalive = last_rssi = last_debug = time.time()
+
             while self.running:
                 try:
-                    loop_counter += 1
-                    
                     # Calculate uptime
                     uptime = (datetime.datetime.now() - connection_start).total_seconds()
                     
                     # Periodic heartbeat in verbose mode
-                    if self.verbose_mode and loop_counter % 20 == 0:  # Every 10 seconds
-                        print(f"\n[DEBUG] Loop #{loop_counter}, Uptime: {uptime:.1f}s, Samples: {self.sample_count}")
+                    if self.verbose_mode and time.time() - last_debug >= 10:
+                        last_debug = time.time()
+                        print(f"\n[DEBUG] Uptime: {uptime:.1f}s, Samples: {self.sample_count}")
                     
                     # Check if BLE is still connected
                     if self.mooshimeter.peripheral.client and not self.mooshimeter.peripheral.client.is_connected:
-                        elapsed = uptime
-                        print(f"\n{Colors.YELLOW}BLE connection lost after {elapsed:.1f} seconds! Attempting to reconnect...{Colors.RESET}")
+                        print(f"\n{Colors.YELLOW}BLE connection lost after {uptime:.1f} seconds! Attempting to reconnect...{Colors.RESET}")
                         
                         # Try to reconnect
                         reconnect_attempts += 1
@@ -736,7 +712,6 @@ class MooshimeterTerminal:
                             # Reconfigure
                             await self.configure_meter()
                             print(f"{Colors.GREEN}Reconnected successfully!{Colors.RESET}")
-                            reconnect_attempts = 0  # Reset counter on success
                             self.last_sample_time = time.time()
                             connection_start = datetime.datetime.now()  # Reset connection timer
                             continue
@@ -757,22 +732,20 @@ class MooshimeterTerminal:
                     if reconnect_attempts > 0:
                         reconnect_attempts = 0
                     
-                    # Update RSSI periodically (every 10 seconds, less frequent to avoid interference)
-                    rssi_check_counter += 1
-                    if rssi_check_counter >= 100:  # Every 10 seconds (0.1s * 100)
+                    # Read RSSI from the connection every 10 seconds
+                    if time.time() - last_rssi >= 10:
+                        last_rssi = time.time()
                         try:
-                            # Update RSSI by scanning (less frequently to avoid BLE conflicts)
                             self.rssi = await self.mooshimeter.peripheral.update_rssi()
                             if self.verbose_mode:
                                 print(f"\n[DEBUG] RSSI updated: {self.rssi} dBm")
                         except Exception as e:
                             if self.verbose_mode:
                                 print(f"\n[DEBUG] RSSI update error: {e}")
-                        rssi_check_counter = 0
                     
-                    # Keep-alive: Send command every 5 seconds to prevent timeout
-                    # More aggressive than original to prevent BLE disconnect
-                    if loop_counter % 50 == 0 and loop_counter > 0:  # Every 5 seconds (0.1s * 50)
+                    # Keep-alive: send a command every 5 seconds to prevent timeout
+                    if time.time() - last_keepalive >= 5:
+                        last_keepalive = time.time()
                         try:
                             # Send pcb_version command as keep-alive (same as original code)
                             # Note: command must be lowercase to match tree

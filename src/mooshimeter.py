@@ -265,7 +265,8 @@ class Mooshimeter:
         Send command to Mooshimeter.
         
         Args:
-            cmd: Command string (e.g., "SAMPLING:RATE 0" or "ADMIN:TREE")
+            cmd: Command string, e.g. "SAMPLING:RATE 0", "CH1:MAPPING SHARED"
+                (a chooser takes an index or a child name) or "ADMIN:TREE"
         """
         if not isinstance(cmd, str):
             return
@@ -307,14 +308,17 @@ class Mooshimeter:
                 if self.verbose:
                     print("This command doesn't accept a payload")
                 return
-            elif node.ntype == NodeType.CHOOSER:
-                b.put(int(payload_str))
-            elif node.ntype == NodeType.VAL_U8 or node.ntype == NodeType.VAL_S8:
-                b.put(int(payload_str), 1)
-            elif node.ntype == NodeType.VAL_U16 or node.ntype == NodeType.VAL_S16:
-                b.put(int(payload_str), 2)
-            elif node.ntype == NodeType.VAL_U32 or node.ntype == NodeType.VAL_S32:
-                b.put(int(payload_str), 4)
+            elif node.ntype in _INT_FORMATS:
+                size, _ = _INT_FORMATS[node.ntype]
+                if node.ntype == NodeType.CHOOSER and not payload_str.isdigit():
+                    # A chooser also accepts a child name, e.g. "CH1:MAPPING SHARED"
+                    choice = next((c for c in node.children if c.name == payload_str.upper()), None)
+                    if choice is None:
+                        print(f'[ERROR] {node_str} has no choice {payload_str}')
+                        return
+                    b.put(choice.get_index(), size)
+                else:
+                    b.put(int(payload_str), size)
             elif node.ntype == NodeType.VAL_STR:
                 b.put(len(payload_str), 2)
                 b.put([ord(c) for c in payload_str])

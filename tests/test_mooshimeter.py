@@ -133,6 +133,18 @@ class SendTests(MeterTestCase):
         trigger = self.code('SAMPLING:TRIGGER')
         self.assertEqual(self.peripheral.writes[0][1:], bytes([trigger | 0x80, 2]))
 
+    def test_chooser_accepts_child_name(self):
+        async def send():
+            await self.meter.send_command('SHARED RESISTANCE')
+            await self.meter.send_command('CH1:MAPPING shared')
+            await self.meter.send_command('SHARED NO_SUCH_CHOICE')
+        self.loop.run_until_complete(send())
+        index = self.meter.tree.get_node_at_longname
+        self.assertEqual([w[1:] for w in self.peripheral.writes], [
+            bytes([self.code('SHARED') | 0x80, index('SHARED:RESISTANCE').get_index()]),
+            bytes([self.code('CH1:MAPPING') | 0x80, index('CH1:MAPPING:SHARED').get_index()]),
+        ])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -97,11 +97,11 @@ mooshimeter_log_20260202_143022.csv
 
 CSV format:
 ```csv
-Sample,Timestamp,Rate_Hz,Depth_samples,CH1 Current (A),CH2 Voltage (V)
-1,2026-02-02 14:30:22.123,1000,32,0.0024,3.3012
-2,2026-02-02 14:30:22.155,1000,32,0.0025,3.2998
-3,2026-02-02 14:30:22.187,1000,32,0.0026,3.3005
-4,2026-02-02 14:30:22.219,2000,32,0.0027,3.3001
+Sample,Timestamp,Rate_Hz,Depth_samples,CH1_Mode,CH1_Value,CH1_Unit,CH2_Mode,CH2_Value,CH2_Unit
+1,2026-02-02 14:30:22.123,1000,32,Current,0.0024,A,Voltage,3.3012,V
+2,2026-02-02 14:30:22.155,1000,32,Current,0.0025,A,Voltage,3.2998,V
+3,2026-02-02 14:30:22.187,1000,32,Current,0.0026,A,Voltage,3.3005,V
+4,2026-02-02 14:30:22.219,2000,32,Resistance,1012.5,Ω,Voltage,3.3001,V
 ...
 ```
 
@@ -110,7 +110,9 @@ Sample,Timestamp,Rate_Hz,Depth_samples,CH1 Current (A),CH2 Voltage (V)
 - **Timestamp**: Absolute time when measurement was received
 - **Rate_Hz**: Sample rate at the time of this measurement
 - **Depth_samples**: Sample depth at the time of this measurement
-- **CH1/CH2 values**: Measurement values with units
+- **CH1_Mode/CH2_Mode**: Measurement mode of each channel for this row (CH1 can change with **M** while logging)
+- **CH1_Value/CH2_Value**: Measurement values
+- **CH1_Unit/CH2_Unit**: Unit of each value
 
 **Important Notes:**
 - Rate and depth are logged **per sample** so changes during logging are captured accurately

@@ -410,7 +410,9 @@ class MooshimeterTerminal:
                     try:
                         self.log_file = open(self.log_filename, 'w', encoding='utf-8', newline='')
                         # Write CSV column headers with rate/depth as columns
-                        self.log_file.write(f"Sample,Timestamp,Rate_Hz,Depth_samples,{self.ch1_label} ({self.ch1_unit}),{self.ch2_label} ({self.ch2_unit})\n")
+                        # Mode and unit go in every row: M/m can switch CH1 while logging
+                        self.log_file.write("Sample,Timestamp,Rate_Hz,Depth_samples,"
+                                            "CH1_Mode,CH1_Value,CH1_Unit,CH2_Mode,CH2_Value,CH2_Unit\n")
                         self.log_file.flush()
                         self.log_sample_number = 0
                         self.logging_enabled = True
@@ -550,7 +552,9 @@ class MooshimeterTerminal:
                     # Get current rate and depth
                     rate_val, rate_str = self.rate_options[self.current_rate_idx]
                     depth_val, depth_str = self.depth_options[self.current_depth_idx]
-                    self.log_file.write(f"{self.log_sample_number},{timestamp},{rate_str},{depth_str},{self.ch1_value},{self.ch2_value}\n")
+                    self.log_file.write(f"{self.log_sample_number},{timestamp},{rate_str},{depth_str},"
+                                        f"{self.ch1_label},{self.ch1_value},{self.ch1_unit},"
+                                        f"{self.ch2_label},{self.ch2_value},{self.ch2_unit}\n")
                     self.log_file.flush()
                 except Exception as e:
                     if self.verbose_mode:

@@ -36,6 +36,7 @@ Changes from original:
 - Cross-platform compatibility (Windows/Linux/macOS)
 """
 import asyncio
+import contextlib
 import sys
 import time
 import platform
@@ -138,8 +139,9 @@ class MooshimeterTerminal:
              'over_text': 'OPEN', 'beep': True},
         ]
         self.current_ch1_mode = 0
-        # False while CH1 mode commands are being sent: samples in flight are from the old mode
-        self.ch1_accepting = True
+        # Per channel ('ch1'/'ch2'): False while mode or range commands are in
+        # flight, see _reconfiguring
+        self.accepting = {'ch1': True, 'ch2': True}
         
         # CH2 voltage ranges as (label, limit), read from the tree in configure_meter
         self.ch2_ranges = []
@@ -313,6 +315,22 @@ class MooshimeterTerminal:
         mode = self.ch1_modes[self.current_ch1_mode]
         return mode['ranges'][mode['range']] if 'range' in mode else None
     
+    @contextlib.asynccontextmanager
+    async def _reconfiguring(self, channel: str):
+        """Wrap commands that change a channel's mode or range ('ch1'/'ch2').
+
+        The meter restarts its sample window on each change, so only samples
+        already in flight are from the old settings. Show '---' and drop the
+        channel's samples until all writes have been acknowledged; otherwise
+        an old reading would be shown (and checked) against the new range.
+        """
+        self.accepting[channel] = False
+        setattr(self, f'{channel}_value', None)
+        try:
+            yield
+        finally:
+            self.accepting[channel] = True
+    
     async def _apply_ch1_mode(self):
         """Send the commands for the selected CH1 mode and update its labels."""
         mode = self.ch1_modes[self.current_ch1_mode]
@@ -320,20 +338,14 @@ class MooshimeterTerminal:
         
         # Reconfigure while sampling, like the official apps: stopping and
         # restarting sampling made the meter take 2-3 s to send a reading,
-        # versus 0.5 s without. The meter restarts its sample window on each
-        # change, so only samples already in flight are from the old mode:
-        # ignore CH1 samples until all writes have been acknowledged.
-        self.ch1_accepting = False
-        self.ch1_value = None
-        try:
+        # versus 0.5 s without
+        async with self._reconfiguring('ch1'):
             if 'shared' in mode:
                 await send(f"SHARED {mode['shared']}")
             await send(f"CH1:MAPPING {mode['mapping']}")
             if 'range' in mode:
                 await send(f'CH1:RANGE_I {mode["range"]}')
             await send('CH1:ANALYSIS 0')  # 0 = MEAN
-        finally:
-            self.ch1_accepting = True
 
         self.ch1_label = mode['name']
         self.ch1_unit = mode['unit']
@@ -380,12 +392,14 @@ class MooshimeterTerminal:
                 mode = self.ch1_modes[self.current_ch1_mode]
                 if len(mode.get('ranges', [])) > 1:
                     mode['range'] = (mode['range'] + step) % len(mode['ranges'])
-                    await self.mooshimeter.send_command(f'CH1:RANGE_I {mode["range"]}')
+                    async with self._reconfiguring('ch1'):
+                        await self.mooshimeter.send_command(f'CH1:RANGE_I {mode["range"]}')
             
             elif key in ('V', 'v'):
                 # Cycle CH2 voltage range
                 self.current_voltage_range_idx = (self.current_voltage_range_idx + step) % len(self.ch2_ranges)
-                await self.mooshimeter.send_command(f'CH2:RANGE_I {self.current_voltage_range_idx}')
+                async with self._reconfiguring('ch2'):
+                    await self.mooshimeter.send_command(f'CH2:RANGE_I {self.current_voltage_range_idx}')
             
             elif key == 'L':
                 # Start logging
@@ -517,7 +531,7 @@ class MooshimeterTerminal:
                     print(f"\n[DEBUG] Ignoring implausible CH1 value: {value}")
                 return
             self.ch1_rejected = 0
-            if not self.ch1_accepting:
+            if not self.accepting['ch1']:
                 if self.verbose_mode:
                     print(f"\n[DEBUG] Ignoring stale CH1 value during reconfiguration: {value}")
                 return
@@ -555,6 +569,10 @@ class MooshimeterTerminal:
                     print(f"\n[DEBUG] Ignoring implausible CH2 value: {value}")
                 return
             self.ch2_rejected = 0
+            if not self.accepting['ch2']:
+                if self.verbose_mode:
+                    print(f"\n[DEBUG] Ignoring stale CH2 value during reconfiguration: {value}")
+                return
             self.ch2_value = value
         
         meter = self.mooshimeter

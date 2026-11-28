@@ -155,9 +155,12 @@ class Mooshimeter:
         self.sample_depth = None
     
     async def connect(self):
-        """Connect to the Mooshimeter and setup notifications."""
-        if not self.peripheral.connected:
-            await self.peripheral.connect()
+        """Connect to the Mooshimeter and setup notifications.
+
+        Raises ConnectionError if the BLE connection can't be made.
+        """
+        if not self.peripheral.connected and not await self.peripheral.connect():
+            raise ConnectionError(f"Could not connect to {self.peripheral.name}")
         
         # Enable notifications on SEROUT
         await self.peripheral.enable_notifications(

@@ -499,10 +499,9 @@ class MooshimeterTerminal:
         self.mooshimeter.verbose = self.verbose_mode  # Enable verbose mode in mooshimeter
         # The meter object sends the keep-alive itself; report failures here
         self.mooshimeter.on_keepalive_error = lambda e: self.notify(f"Keep-alive failed: {e}", Colors.RED)
-        await self.mooshimeter.connect()
-        
-        # Load configuration tree and unlock the meter
+        # Connect, load the configuration tree and unlock the meter
         try:
+            await self.mooshimeter.connect()
             await self.mooshimeter.load_tree()
             await self.mooshimeter.unlock()
         except Exception as e:

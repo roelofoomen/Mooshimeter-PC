@@ -176,6 +176,16 @@ class SendTests(MeterTestCase):
         self.assertGreaterEqual(len(keepalives), 2)
         self.assertEqual(len(self.peripheral.writes), sent, 'keep-alive kept running after disconnect')
 
+    def test_failed_connect_raises(self):
+        self.peripheral.connected = False
+        self.peripheral.name = 'Mooshimeter V.1'
+
+        async def connect():
+            return False  # BLEPeripheral.connect reports failure this way
+        self.peripheral.connect = connect
+        with self.assertRaises(ConnectionError):
+            self.loop.run_until_complete(self.meter.connect())
+
     def test_chooser_accepts_child_name(self):
         async def send():
             await self.meter.send_command('SHARED RESISTANCE')

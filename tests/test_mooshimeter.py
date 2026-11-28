@@ -180,7 +180,7 @@ class SendTests(MeterTestCase):
         self.peripheral.connected = False
         self.peripheral.name = 'Mooshimeter V.1'
 
-        async def connect():
+        async def connect(timeout=30.0):
             return False  # BLEPeripheral.connect reports failure this way
         self.peripheral.connect = connect
         with self.assertRaises(ConnectionError):

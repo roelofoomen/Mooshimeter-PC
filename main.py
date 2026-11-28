@@ -78,6 +78,12 @@ RSSI_INTERVAL = 2.0
 # lone ESC
 ESCAPE_SEQUENCE = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|O.|.)?', re.DOTALL)
 
+# BLE connect timeout for reconnect attempts. Connecting normally takes about
+# a second; at the edge of range a failing connect would otherwise hang for
+# the 30 s first-connect timeout before the next scan. (The first connect
+# keeps 30 s: service discovery on Windows can be slow.)
+RECONNECT_TIMEOUT = 10.0
+
 # Seconds a status line message stays up unless it's shown again
 STATUS_SECONDS = 10.0
 
@@ -106,6 +112,7 @@ class MooshimeterTerminal:
         self.running = False
         self.display_initialized = False
         self.pending_keys = []  # Keys read from the terminal but not yet handled
+        self.terminal = sys.stdout  # The live display's output, see display_readings
         self.status_message = ""  # Shown on the status line inside the live display
         self.status_tag = None  # Who set status_message, so only they clear it
         self.status_expires = 0.0
@@ -352,14 +359,22 @@ class MooshimeterTerminal:
         self.ch1_label = mode['name']
         self.ch1_unit = mode['unit']
     
-    async def _reconnect(self) -> bool:
+    async def _reconnect(self, status) -> bool:
         """One reconnect attempt; True if connected and configured again.
 
-        Q quits even mid-attempt: the attempt runs as a task while keys are
-        checked, since a scan plus connect can take over 10 seconds.
+        The attempt runs as a task, since a scan plus connect can take over
+        10 seconds. Meanwhile the display keeps showing status() (so the
+        time since the link went down keeps counting) and Q quits.
         """
         attempt = asyncio.create_task(self._reconnect_attempt())
+        last_draw = 0.0
+        echo = True
         while not attempt.done():
+            if time.time() - last_draw >= 1.0:
+                last_draw = time.time()
+                self.notify(status(), tag='reconnect', echo=echo)
+                echo = False  # In verbose mode, print the status once per attempt
+                self.display_readings()
             if self.check_keyboard() in ('q', 'Q'):
                 attempt.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -377,7 +392,7 @@ class MooshimeterTerminal:
             with quiet:
                 await self.mooshimeter.disconnect()
                 await asyncio.sleep(2)  # Let the meter start advertising again
-                if not await self.scan_and_connect():
+                if not await self.scan_and_connect(connect_timeout=RECONNECT_TIMEOUT):
                     return False
                 await self.configure_meter()
             return True
@@ -489,12 +504,13 @@ class MooshimeterTerminal:
                         pass
                 print(f"{Colors.YELLOW}Exiting...{Colors.RESET}")
     
-    async def scan_and_connect(self, timeout: float = 5.0) -> bool:
+    async def scan_and_connect(self, timeout: float = 5.0, connect_timeout: float = 30.0) -> bool:
         """
         Scan for Mooshimeter and connect to strongest signal.
         
         Args:
             timeout: Scan timeout in seconds
+            connect_timeout: BLE connect timeout in seconds
             
         Returns:
             True if connected successfully
@@ -539,7 +555,7 @@ class MooshimeterTerminal:
         self.mooshimeter.on_keepalive_error = lambda e: self.notify(f"Keep-alive failed: {e}", Colors.RED)
         # Connect, load the configuration tree and unlock the meter
         try:
-            await self.mooshimeter.connect()
+            await self.mooshimeter.connect(timeout=connect_timeout)
             await self.mooshimeter.load_tree()
             await self.mooshimeter.unlock()
         except Exception as e:
@@ -722,11 +738,13 @@ class MooshimeterTerminal:
             # Redraw from the top-left corner, clearing each line and everything
             # below, so stray output can never leave stale copies behind.
             # (Counting lines and moving up breaks as soon as anything else prints.)
+            # Written to the terminal captured at startup: during a reconnect
+            # attempt sys.stdout is redirected to hide the scan/connect output
             if not self.display_initialized:
-                sys.stdout.write("\033[2J")  # Clear screen once
+                self.terminal.write("\033[2J")  # Clear screen once
             frame = "\n".join(line + "\033[K" for line in display.split("\n"))
-            sys.stdout.write("\033[H" + frame + "\033[J")
-            sys.stdout.flush()
+            self.terminal.write("\033[H" + frame + "\033[J")
+            self.terminal.flush()
         self.display_initialized = True
     
     async def run(self):
@@ -781,12 +799,14 @@ class MooshimeterTerminal:
                             if self.verbose_mode:
                                 print(f"\n[DEBUG] Connection lost after {uptime:.1f}s")
                         reconnect_attempts += 1
-                        status = f"Connection lost {time.time() - lost_at:.0f}s ago, reconnecting (attempt {reconnect_attempts})"
-                        if reconnect_attempts > 1:
-                            status += f"; last attempt: {self.last_connect_error}"
-                        self.notify(status + ". Press Q to quit.", tag='reconnect')
-                        self.display_readings()
-                        if await self._reconnect():
+                        previous_error = self.last_connect_error if reconnect_attempts > 1 else ""
+                        
+                        def reconnect_status(attempt=reconnect_attempts, since=lost_at, why=previous_error):
+                            status = f"Connection lost {time.time() - since:.0f}s ago, reconnecting (attempt {attempt})"
+                            if why:
+                                status += f"; last attempt: {why}"
+                            return status + ". Press Q to quit."
+                        if await self._reconnect(reconnect_status):
                             self.notify(f"Reconnected after {time.time() - lost_at:.0f}s", Colors.GREEN)
                             lost_at = None
                             self.last_sample_time = time.time()

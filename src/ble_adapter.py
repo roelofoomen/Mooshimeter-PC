@@ -69,17 +69,19 @@ class BLEPeripheral:
         self.characteristics: Dict[str, BleakGATTCharacteristic] = {}
         self.notify_callbacks: Dict[str, Callable] = {}
     
-    async def connect(self) -> bool:
+    async def connect(self, timeout: float = 30.0) -> bool:
         """
         Connect to the peripheral.
+        
+        Args:
+            timeout: Connect timeout in seconds
         
         Returns:
             True if connected successfully
         """
         try:
-            # Create client with timeout parameter
-            # On Windows, setting a longer timeout can help prevent premature disconnects
-            self.client = BleakClient(self.device, timeout=30.0, disconnected_callback=self._on_disconnect)
+            # On Windows, a longer timeout can help prevent premature disconnects
+            self.client = BleakClient(self.device, timeout=timeout, disconnected_callback=self._on_disconnect)
             self._disconnect_requested = False
             await self.client.connect()
             self.connected = True

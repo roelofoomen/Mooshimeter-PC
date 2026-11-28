@@ -37,6 +37,7 @@ Changes from original:
 """
 import asyncio
 import contextlib
+import io
 import sys
 import time
 import platform
@@ -162,6 +163,7 @@ class MooshimeterTerminal:
         self.sample_depth = "Unknown"
         self.rssi = -100  # Signal strength
         self.rssi_task = None  # Background RSSI read, see _refresh_rssi
+        self.last_connect_error = ""  # Why the last scan_and_connect failed
         
         # Data logging
         self.logging_enabled = False
@@ -350,6 +352,44 @@ class MooshimeterTerminal:
         self.ch1_label = mode['name']
         self.ch1_unit = mode['unit']
     
+    async def _reconnect(self) -> bool:
+        """One reconnect attempt; True if connected and configured again.
+
+        Q quits even mid-attempt: the attempt runs as a task while keys are
+        checked, since a scan plus connect can take over 10 seconds.
+        """
+        attempt = asyncio.create_task(self._reconnect_attempt())
+        while not attempt.done():
+            if self.check_keyboard() in ('q', 'Q'):
+                attempt.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await attempt
+                self.running = False
+                return False
+            await asyncio.sleep(0.1)
+        return attempt.result()
+    
+    async def _reconnect_attempt(self) -> bool:
+        # Outside verbose mode, hide the scan/connect output: it would scroll
+        # the live display, which shows the reconnect status instead
+        quiet = contextlib.nullcontext() if self.verbose_mode else contextlib.redirect_stdout(io.StringIO())
+        try:
+            with quiet:
+                await self.mooshimeter.disconnect()
+                await asyncio.sleep(2)  # Let the meter start advertising again
+                if not await self.scan_and_connect():
+                    return False
+                await self.configure_meter()
+            return True
+        except Exception as e:
+            self.last_connect_error = str(e)
+            # Drop the link so the next pass retries: if setup failed while
+            # still connected, the meter would otherwise stay unconfigured
+            with contextlib.suppress(Exception):
+                await self.mooshimeter.disconnect()
+            await asyncio.sleep(2)
+            return False
+    
     async def _refresh_rssi(self):
         """Read RSSI from the connected meter (run as a background task)."""
         try:
@@ -459,9 +499,6 @@ class MooshimeterTerminal:
         Returns:
             True if connected successfully
         """
-        print("=" * 60)
-        print("Mooshimeter Terminal Interface")
-        print("=" * 60)
         print(f"Scanning for BLE devices for {timeout} seconds...")
         sys.stdout.flush()
         
@@ -481,6 +518,7 @@ class MooshimeterTerminal:
         sys.stdout.flush()
         
         if not peripherals:
+            self.last_connect_error = "meter not found"
             print("No Mooshimeter devices found!")
             sys.stdout.flush()
             return False
@@ -505,6 +543,7 @@ class MooshimeterTerminal:
             await self.mooshimeter.load_tree()
             await self.mooshimeter.unlock()
         except Exception as e:
+            self.last_connect_error = str(e)
             print(f"{Colors.RED}Setup failed: {e}{Colors.RESET}")
             await self.mooshimeter.disconnect()
             return False
@@ -697,6 +736,10 @@ class MooshimeterTerminal:
             import datetime
             connection_start = datetime.datetime.now()
             
+            print("=" * 60)
+            print("Mooshimeter Terminal Interface")
+            print("=" * 60)
+            
             # Scan and connect
             if not await self.scan_and_connect():
                 return
@@ -712,8 +755,8 @@ class MooshimeterTerminal:
             
             stall_warned = False
             self.last_sample_time = time.time()
+            lost_at = None  # When the link went down, while reconnecting
             reconnect_attempts = 0
-            max_reconnect_attempts = 3
             # Periodic tasks are timed by the clock: a loop pass can take much
             # longer than 0.1 s (e.g. during a mode switch)
             last_rssi = last_debug = time.time()
@@ -728,50 +771,28 @@ class MooshimeterTerminal:
                         last_debug = time.time()
                         print(f"\n[DEBUG] Uptime: {uptime:.1f}s, Samples: {self.sample_count}")
                     
-                    # Check if BLE is still connected
+                    # Check if BLE is still connected; if not, keep trying to
+                    # reconnect until it works or the user quits
                     if self.mooshimeter.peripheral.client and not self.mooshimeter.peripheral.client.is_connected:
-                        print(f"\n{Colors.YELLOW}BLE connection lost after {uptime:.1f} seconds! Attempting to reconnect...{Colors.RESET}")
-                        
-                        # Try to reconnect
+                        if lost_at is None:
+                            lost_at = time.time()
+                            reconnect_attempts = 0
+                            self.ch1_value = self.ch2_value = None
+                            if self.verbose_mode:
+                                print(f"\n[DEBUG] Connection lost after {uptime:.1f}s")
                         reconnect_attempts += 1
-                        if reconnect_attempts > max_reconnect_attempts:
-                            print(f"\n{Colors.RED}Failed to reconnect after {max_reconnect_attempts} attempts.{Colors.RESET}")
-                            self.running = False
-                            break
-                        
-                        try:
-                            # Disconnect cleanly
-                            await self.mooshimeter.disconnect()
-                            await asyncio.sleep(2)  # Wait before reconnecting
-                            
-                            # Reconnect
-                            print(f"{Colors.CYAN}Reconnecting (attempt {reconnect_attempts}/{max_reconnect_attempts})...{Colors.RESET}")
-                            if not await self.scan_and_connect():
-                                print(f"{Colors.RED}Reconnection failed{Colors.RESET}")
-                                continue
-                            
-                            # Reconfigure
-                            await self.configure_meter()
-                            print(f"{Colors.GREEN}Reconnected successfully!{Colors.RESET}")
+                        status = f"Connection lost {time.time() - lost_at:.0f}s ago, reconnecting (attempt {reconnect_attempts})"
+                        if reconnect_attempts > 1:
+                            status += f"; last attempt: {self.last_connect_error}"
+                        self.notify(status + ". Press Q to quit.", tag='reconnect')
+                        self.display_readings()
+                        if await self._reconnect():
+                            self.notify(f"Reconnected after {time.time() - lost_at:.0f}s", Colors.GREEN)
+                            lost_at = None
                             self.last_sample_time = time.time()
-                            connection_start = datetime.datetime.now()  # Reset connection timer
-                            continue
-                            
-                        except Exception as e:
-                            print(f"\n{Colors.RED}Reconnection error: {e}{Colors.RESET}")
-                            # Drop the link so the next pass retries: if setup
-                            # failed while still connected, the meter would
-                            # otherwise stay unconfigured with nothing retrying
-                            try:
-                                await self.mooshimeter.disconnect()
-                            except Exception:
-                                pass
-                            await asyncio.sleep(2)
-                            continue
+                            connection_start = datetime.datetime.now()
+                        continue
                     
-                    # Reset reconnect counter if connected
-                    if reconnect_attempts > 0:
-                        reconnect_attempts = 0
                     
                     # Read RSSI from the connection every RSSI_INTERVAL seconds, in the
                     # background: on an idle link a read took about 750 ms, and

@@ -11,7 +11,7 @@ A modern, cross-platform Python terminal interface for the Mooshimeter Bluetooth
 - ✅ **Interactive Controls**: Keyboard shortcuts for all settings
 - ✅ **Multiple Modes**: Current, Voltage, Resistance, Diode measurements
 - ✅ **Auto-ranging**: Automatic and manual range selection
-- ✅ **Overload Detection**: Visual indicators for OPEN/OVER conditions
+- ✅ **Overload Detection**: OVLD indicator, with a hint to select a higher range
 - ✅ **Data Logging**: CSV export with timestamps
 - ✅ **Standalone Executable**: Build Windows executable with PyInstaller
 
@@ -85,8 +85,10 @@ The display shows current ranges in brackets:
 ```
 
 **Overload Indicators:**
-- **OVER**: The reading exceeds the selected range. For resistance, press **S** for a higher range
-- **OPEN**: Nothing connected (or more than about 11 MΩ) on the highest resistance range, or open probes in diode mode
+- **OVLD**: The reading is outside the selected range, in any mode. A meter can't tell an open circuit from a value
+  above the range, so open probes show **OVLD** too. When a higher range exists, the status line says which key selects
+  it (**S** for CH1, **V** for CH2). A negative voltage or current past the range shows **-OVLD**. A resistance well
+  below zero (under −5 % of the range) also shows **OVLD**: an external voltage is driving the probes
 
 Values are shown in the range's unit, e.g. `4.7002 kΩ` on the 10kΩ range.
 
@@ -405,7 +407,7 @@ Contributions welcome! Areas for improvement:
   - Real-time display with 10Hz refresh rate
   - Data logging to CSV
   - Resistance ranging (1kΩ - 10MΩ)
-  - Overload detection (OPEN/OVER indicators)
+  - Overload detection (OVLD indicator)
   - PyInstaller executable support
   - Cross-platform (Windows/Linux/macOS)
   - Python 3.7+ only

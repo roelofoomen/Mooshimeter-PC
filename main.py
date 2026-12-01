@@ -91,6 +91,10 @@ STATUS_SECONDS = 10.0
 # its last good reading
 REJECTS_BEFORE_BLANK = 3
 
+# A resistance below this multiple of the range limit (i.e. -5 %) is no
+# reading: an external voltage drives the probes (as MooshRevolt treats it)
+NEGATIVE_OVERLOAD = -0.05
+
 # A reading counts as out of range above this multiple of the range limit
 OVER_RANGE_FACTOR = 1.32
 
@@ -148,13 +152,15 @@ class MooshimeterTerminal:
             # With open probes the meter reports a clipped value from 1.255x the
             # range (1kΩ: 1255.08, 1MΩ: 1.264M), below the general 1.32x cutoff,
             # so resistance uses 1.1x (the official apps' autorange-up point).
-            # 'over_text' shows on the top range; lower ranges show OVER.
+            # Over-range shows OVLD on every range: a meter can't tell an open
+            # circuit from a value above the range. 'unsigned' modes have no
+            # meaningful sign when overloaded (open probes on 10kΩ read -5.6e14).
             {'name': 'Resistance', 'unit': 'Ω', 'mapping': 'SHARED', 'shared': 'RESISTANCE',
-             'range': 1, 'over_text': 'OPEN', 'over_factor': 1.1},  # Start on 10kΩ
+             'range': 1, 'over_factor': 1.1, 'unsigned': True},  # Start on 10kΩ
             # Diode has a single range (1.2 V); setting it explicitly keeps the meter
             # from staying on a resistance range index that DIODE doesn't have
             {'name': 'Diode', 'unit': 'V', 'mapping': 'SHARED', 'shared': 'DIODE', 'range': 0,
-             'over_text': 'OPEN', 'beep': True},
+             'unsigned': True, 'beep': True},
         ]
         self.current_ch1_mode = 0
         # Per channel ('ch1'/'ch2'): False while mode or range commands are in
@@ -685,19 +691,44 @@ class MooshimeterTerminal:
         await asyncio.sleep(0.5)
     
     @staticmethod
-    def _format_reading(value, limit, unit, color, over_text='OVER', over_factor=OVER_RANGE_FACTOR):
+    def _overloaded(value, limit, over_factor=OVER_RANGE_FACTOR, unsigned=False):
+        """Whether value is past the range: above over_factor x the limit, or
+        (for resistance-like unsigned modes) below -5 % of it, which means an
+        external voltage drives the probes rather than a real reading."""
+        if value is None or limit is None:
+            return False
+        return abs(value) > over_factor * limit or (unsigned and value < NEGATIVE_OVERLOAD * limit)
+    
+    @classmethod
+    def _format_reading(cls, value, limit, unit, color, over_factor=OVER_RANGE_FACTOR, unsigned=False):
         """Fixed-width reading and its unit, e.g. ('    1.2642', 'MΩ').
 
         The value is scaled to the range's prefix so it always fits the
-        column; '---' if there's no value, over_text past over_factor x the
-        range limit.
+        column; '---' if there's no value; OVLD past the range (-OVLD for a
+        negative overload where the sign means something).
         """
         prefix, factor = si_prefix(limit) if limit is not None else ('', 1.0)
         if value is None:
             return f"   {Colors.BOLD}---{Colors.RESET}    ", prefix + unit
-        if limit is not None and abs(value) > over_factor * limit:
-            return f"{Colors.BOLD}{Colors.RED}{over_text:^10s}{Colors.RESET}", prefix + unit
+        if cls._overloaded(value, limit, over_factor, unsigned):
+            text = '-OVLD' if value < 0 and not unsigned else 'OVLD'
+            return f"{Colors.BOLD}{Colors.RED}{text:^10s}{Colors.RESET}", prefix + unit
         return f"{Colors.BOLD}{color}{value / factor:>10.4f}{Colors.RESET}", prefix + unit
+    
+    def _overload_hint(self):
+        """Status hint while a channel's value is too large for its range and a
+        higher range exists. (A negative resistance isn't helped by a higher
+        range, so only the magnitude counts here.)"""
+        mode = self.ch1_modes[self.current_ch1_mode]
+        rng = self._ch1_range()
+        if (rng and mode['range'] < len(mode.get('ranges', [])) - 1
+                and self._overloaded(self.ch1_value, rng[1], mode.get('over_factor', OVER_RANGE_FACTOR))):
+            return "CH1 overload: press S for a higher range"
+        idx = self.current_voltage_range_idx
+        if (self.ch2_ranges and idx < len(self.ch2_ranges) - 1
+                and self._overloaded(self.ch2_value, self.ch2_ranges[idx][1])):
+            return "CH2 overload: press V for a higher range"
+        return None
     
     def display_readings(self):
         """Display current readings in DMM-style with in-place updates."""
@@ -706,13 +737,10 @@ class MooshimeterTerminal:
             self.status_tag = None
         ch1_mode = self.ch1_modes[self.current_ch1_mode]
         ch1_rng = self._ch1_range()
-        # Past the top range the mode's own text (e.g. OPEN); below it just
-        # OVER, since a higher range may measure it
-        on_top_range = ch1_mode.get('range', 0) == len(ch1_mode.get('ranges', [None])) - 1
         ch1_str, ch1_unit = self._format_reading(
             self.ch1_value, ch1_rng[1] if ch1_rng else None, self.ch1_unit, Colors.CYAN,
-            over_text=ch1_mode.get('over_text', 'OVER') if on_top_range else 'OVER',
-            over_factor=ch1_mode.get('over_factor', OVER_RANGE_FACTOR))
+            over_factor=ch1_mode.get('over_factor', OVER_RANGE_FACTOR),
+            unsigned=ch1_mode.get('unsigned', False))
         ch2_rng = self.ch2_ranges[self.current_voltage_range_idx] if self.ch2_ranges else None
         ch2_str, ch2_unit = self._format_reading(
             self.ch2_value, ch2_rng[1] if ch2_rng else None, self.ch2_unit, Colors.GREEN)
@@ -852,6 +880,13 @@ class MooshimeterTerminal:
                     elif stall_warned:
                         self.clear_status('stall')  # Samples resumed
                         stall_warned = False
+                    
+                    # Point to a higher range while a manual range is overloaded
+                    hint = self._overload_hint()
+                    if hint and (self.status_tag == 'overload' or not self.status_message):
+                        self.notify(hint, echo=False, tag='overload')
+                    elif not hint:
+                        self.clear_status('overload')
                     
                     # Update display
                     self.display_readings()

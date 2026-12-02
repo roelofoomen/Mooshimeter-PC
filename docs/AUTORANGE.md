@@ -1,15 +1,14 @@
 # Autorange design
 
-Status: **design agreed, not implemented**. The decisions on the open questions are in §9. Branch `autorange`, based
-on `review-fixes`.
+Status: **design agreed, revised after a critical review (§9, decisions 10-16), not implemented.** Branch `autorange`,
+based on `review-fixes`.
 
 This document designs automatic range selection for the CH1 resistance mode and CH2 voltage. It starts from what the
-Mooshimeter firmware offers and what we measured on a real meter. It then compares how four existing implementations
-autorange: the official Mooshim apps, MooshRevolt, and two firmwares for the EEVblog 121GW meter. The 121GW's official
-firmware v2.05 descends from UEi, a professional meter maker. It runs on real meters, so it's a fair reference for
-thresholds, overload handling and settling, but its *speed* and a few range loops are a known annoyance for owners
-(§3). From those it derives rules, and
-it ends with an algorithm, its parameters, a test plan and open questions.
+Mooshimeter firmware offers and what we measured on a real meter. It then compares how five existing implementations
+autorange: the two official Mooshim apps, MooshRevolt, and two firmwares for the EEVblog 121GW meter. The 121GW's
+official firmware v2.05 descends from UEi, a professional meter maker. It runs on real meters, so it's a fair reference
+for thresholds, overload handling and settling, but its *speed* and a few range loops are a known annoyance for owners
+(§3). From those it derives rules, and it ends with an algorithm, its parameters, a test plan and the decisions taken.
 
 References are to the clones in `../reference/`, as `repo/path:line`. The 121GW Open Firmware is under a
 non-commercial licence that is incompatible with GPL-3, so this document uses **its ideas only, none of its code**.
@@ -126,8 +125,9 @@ Paths: Mooshim under `official/`; MooshRevolt under `moosh-revolt-multimeter/` (
   - discard readings after a change.
 
   It differs in three ways:
-  - **Up is always one step,** even for a valid reading: "a saturated reading carries no magnitude"
-    (`meter_input.dart:83-87`). We separate clipped readings (≥ 1.2 ×) from valid ones (1.1-1.2 ×).
+  - **Up is always one step,** also for a clipped reading: "a saturated reading carries no magnitude"
+    (`meter_input.dart:83-87`). For 10× ranges a valid over-range reading (1.1-1.2 ×) means one step up anyway, so
+    we agree there. We differ only for clipped readings: resistance jumps to the top range (5.3).
   - **Down needs a single reading,** for fast continuity checks. There is no protection against hunting.
   - **Settling is time-based:** 2 × sample period + 100 ms, which scales with the depth by itself.
 - **Neither 121GW firmware goes up faster than down.** Up and down are equally eager, apart from the ohms guard.
@@ -152,10 +152,9 @@ BM869s** (high-end handheld). Their results take precedence over this table.
 | More resolution means slower readings, and bench manuals advise a fixed range for fast or repeated measurements | sure | matches the logging decision (5.7) and `FAST_SEARCH` |
 
 **Deliberate additions beyond established practice,** because of this meter's weaknesses:
-- **The hunting lock (5.5)** isn't standard on a multimeter: good meters rely on hysteresis, and anti-hunting appears
-  mostly for capacitance. It's added because the Mooshimeter uses a different test current per resistance range, so
-  nonlinear parts can read differently on each. It is kept **conservative**: it only acts after two full reversals,
-  never blocks an up step, and releases on any clear change.
+- **A hunting lock (5.5)** isn't standard on a multimeter: good meters rely on hysteresis, and anti-hunting appears
+  mostly for capacitance. It's **deferred**: it's only built if the measurements show that nonlinear parts make this
+  meter hunt despite the hysteresis and `DOWN_COUNT`.
 - **Treating clipped values separately (5.1 `CLIP`)** is needed because this meter's clipped values look like readings
   (1255 Ω, §2). A professional meter flags overload in hardware.
 
@@ -163,9 +162,12 @@ BM869s** (high-end handheld). Their results take precedence over this table.
 
 Each principle gives its source.
 
-1. **Up fast, down slow.** A reading past the range is clipped or nearly so, so it is worthless: switch up at once.
-   Going down too early is what causes hunting, so require several readings in a row. *(General DMM practice, not in
-   the four references. They use the same eagerness both ways, apart from the 121GW's ohms guard.)*
+1. **Up fast, down slow, but acquire at once.** A reading past the range is clipped or nearly so: switch up quickly.
+   A measurement that **drifts** down may go back up, which is how hunting starts: require several readings in a row.
+   But when there was **no measurement before** (start, `OVLD`/open probes, a clip jump), there is no history to hunt
+   on: the first valid reading picks its range at once. *(Up fast, down slow is general DMM practice; the 121GW's ohms
+   guard is a form of it. Acquiring at once follows zombu4's correction after a saturation jump and MooshRevolt's
+   single-reading down step.)*
 2. **Use hysteresis matched to the range ratio.** Up above 1.1 × FS, down only when the reading fits the lower range
    with 10 % headroom (< 0.9 × FS_lower). *(Mooshim; the same thresholds in both 121GW firmwares.)*
 3. **Decide only on settled readings.** A reading counts only once it arrives after every range write has been
@@ -180,7 +182,7 @@ Each principle gives its source.
 
    Our meter uses a different converter, so this exact effect isn't certain, but the lesson holds: **after a switch
    from a clipped range, the first reading is suspect until measured otherwise.** That matters most where this design
-   acts on a single reading: ACQUIRING (5.3 rule 0) and the correction after a clip jump (5.3 rule 1). Hence
+   acts on a single reading: ACQUIRING, which includes the correction after a clip jump (5.3). Hence
    `SETTLE_AFTER_CLIP` (§6).
 
    MooshRevolt, on the same meter, discards readings for **2 × sample period + 100 ms** after every change
@@ -188,14 +190,17 @@ Each principle gives its source.
    depth by itself. Ours combines both: **the write acknowledgement, then at least `SETTLE_READINGS` readings that
    started after it**. A reading counts only if it arrives at least one sample period (depth / rate) after the
    acknowledgement, so a reading whose window began before the change can't count, at any depth.
-4. **Jump to the target, not one step at a time,** whenever the reading is trustworthy. *(zombu4 fast path.)*
+4. **Jump to the target, not one step at a time,** whenever the reading is trustworthy. *(zombu4 fast path.)* In
+   practice this matters going **down** and when acquiring. Going up, a valid over-range reading on 10× ranges always
+   means exactly one step; only a clipped reading jumps further (principle 5).
 5. **Treat a suspected clipped reading as "unknown, but large".** On resistance, jump to the top range and correct
    downward from a real reading. *(zombu4 saturation jump; our clip measurements in §2.)*
 6. **Show `---` while switching,** never a stale or wrong number. *(The fixes for v2.05 defects OF-33/OF-34 in both 121GW
    projects; already done by `_reconfiguring`.)*
-7. **Detect hunting and stop it.** When the range flips back and forth, hold the higher range until the reading clearly
-   changes. *(zombu4 anti-hunting, generalised from capacitance to resistance: on our meter, test currents differ per
-   range, so nonlinear parts can read differently on each.)*
+7. **Prevent hunting with hysteresis first; lock only if measured necessary.** The 10:1 hysteresis, `DOWN_COUNT` and
+   settling prevent hunting on linear inputs. Nonlinear parts (a diode in resistance mode) might still hunt, because
+   test currents differ per range. A lock that holds the higher range (zombu4's anti-hunting, 5.5) is deferred until
+   the measurements show it's needed.
 8. **Give OL a small hysteresis on the top range,** so the display doesn't flicker between `OVLD` and a value.
    *(Set at 110 %, clear at 108.3 %: v2.05, kept by zombu4. zombu4 also fixed v2.05's defect OF-20, where the OL state
    carried over into the next mode: so reset it on every mode and range change.)*
@@ -211,16 +216,18 @@ Each principle gives its source.
 
 ### 5.1 Definitions
 
-Per channel in auto: the ranges `R[0] < R[1] < ... < R[n-1]` (full scale, from the tree), the current index `i`, and
-`v = |reading|` (after the existing plausibility filter, which already drops non-finite values and junk such as
-`-6e-33`).
+Per channel in auto: the ranges `R[0] < R[1] < ... < R[n-1]` (full scale, from the tree), the current index `i`, the
+signed `reading` and `v = |reading|` (after the existing plausibility filter, which already drops non-finite values and
+junk such as `-6e-33`).
 
 - **Home range** `H(v)` = the lowest `j` with `v < 0.9 × R[j]`, or `n-1` if none.
   This is the range that holds `v` with 10 % headroom.
-- **Over:** `v > UP × R[i]`, with `UP = 1.1`.
-- **Under:** `H(v) < i`, meaning the reading would fit a lower range with headroom.
-- **Suspect clip:** over, and `v > CLIP × R[i]` with `CLIP = 1.2`, below the lowest measured clip value of 1.255 × FS.
+- **Over:** `v > UP × R[i]`, with `UP = 1.1`. For 10× ranges, a valid over-range reading always has `H(v) = i+1`.
+- **Clip suspect:** `v > CLIP × R[i]` with `CLIP = 1.2`, below the lowest measured clip value of 1.255 × FS.
   Such a value may be the clip level, not a measurement.
+- **Under:** `H(v) < i`, meaning the reading would fit a lower range with headroom.
+- **No measurement:** `OVLD` on the top range, or (resistance) a reading below −5 % of the range, which means an
+  external voltage drives the probes (principle 10). No range decision is ever based on it.
 
 `H` makes both directions consistent. After switching to `H(v)`, the up rule isn't met there (`v < 0.9 R[j]`), and the
 down rule isn't met either (`j` is the lowest such range). So one reading can never trigger a second switch.
@@ -229,85 +236,84 @@ Between `0.9 R[i]` and `1.1 R[i]` the range stays put: that band is the hysteres
 ### 5.2 States
 
 ```
-          ┌──────────────── S/s, V/v ─────────────────┐
-          ▼                                            │
-     ┌────────┐  A/W key, mode entry,  ┌───────────┐   │   ┌──────────┐
-     │ MANUAL │ ─ connect (top range) ▶│ ACQUIRING │ ──┴─▶ │ TRACKING │ ◀────────────┐
-     └────────┘                        └─────┬─────┘ first └────┬─────┘              │
-                                             │     settled      │ over / under       │ first settled
-                                             │     reading:     │ (rules in 5.3)     │ reading
-                                             │     H(v) at once ▼                    │
-                                             │              ┌──────────┐        ┌────┴─────┐
-                                             └─────────────▶│SWITCHING │──acks─▶│ SETTLING │
-                                                            └──────────┘        └──────────┘
-                     (hunting detected: TRACKING with a lock, see 5.5)
+     ┌────────┐  A/W, mode entry, connect      ┌───────────┐  first valid reading: H(v)  ┌──────────┐
+     │ MANUAL │ ──────── (top range) ────────▶ │ ACQUIRING │ ──────────────────────────▶ │ TRACKING │
+     └────────┘                                 └───────────┘                             └────┬─────┘
+          ▲                                        ▲     ▲                                     │
+          │ S/s, V/v (any state)                   │     │ no measurement (OVLD on top,        │ over / clip /
+          │                                        │     │ negative resistance)                │ short / under
+          │                                        │     └─────────────────────────────────────┤ (5.3)
+          │                                        │ after a clip jump                         ▼
+          │                                        │                       ┌──────────┐   ┌──────────┐
+          │                                        └───────────────────────│ SETTLING │◀──│SWITCHING │
+          │                                                                └──────────┘acks└──────────┘
 ```
 
-- **ACQUIRING:** auto has just started on the top range (5.6) and nothing is known about the input yet. The first settled
-  reading picks the range directly: `H(v)`, without the `DOWN_COUNT` wait.
+- **ACQUIRING:** the input is unknown: auto has just started (on the top range, 5.6), there was no measurement
+  (`OVLD` on the top range or a negative resistance), or a clip jump has just landed on the top range. The first
+  settled, valid reading switches straight to `H(v)` (if different), then TRACKING. This is principle 1's "acquire at
+  once".
 - **SWITCHING:** the `RANGE_I` write is in flight inside `_reconfiguring`. The display shows `---` and readings are dropped.
-- **SETTLING:** from the acknowledgement until the first reading after it (`SETTLE_READINGS = 1`, more on high ohms
-  ranges, see §6). That reading is shown, but only an **up** decision may act on it (principle 1).
-  - **After a switch away from a clipped reading** (a clip jump, or ACQUIRING when the start range was overloaded),
-    `SETTLE_AFTER_CLIP` more readings are discarded before any decision. They aren't shown either, so the display
-    stays at `---` (principle 3: the reading after an overload may be skewed).
-- **TRACKING:** each reading is evaluated as in 5.3.
+- **SETTLING:** from the acknowledgement until `SETTLE_READINGS` readings that started after it (principle 3). The
+  first is shown. In TRACKING only an **up** decision may act on it.
+  - **After a switch away from a clipped reading** (a clip jump), `SETTLE_AFTER_CLIP` more readings are discarded and
+    not shown, so the display stays at `---` (principle 3: the reading after an overload may be skewed).
+- **TRACKING:** a known measurement; each reading is evaluated as in 5.3.
 
-### 5.3 Decisions in TRACKING (and up-only in SETTLING)
+### 5.3 Decisions
 
-0. **In ACQUIRING:** the first settled reading switches straight to `H(v)` when that is lower than the top range, then
-   goes to TRACKING. One reading is enough here: this is the first look at an unknown input, so there is no history of
-   switching back and forth to guard against. The top range is the one least likely to be overloaded, but if it is
-   (above its limit), `SETTLE_AFTER_CLIP` applies after the switch as well.
-1. **Over and suspect clip:**
-   - Resistance: switch to the top range `n-1`, and mark the next down step as a "correction".
-   - Voltage: switch to the top range. With two ranges this is the same as the next step, and it is also the safe one.
-2. **Over, not a clip suspect:** switch to `max(H(v), i+1)` at once. One reading is enough, because a reading past the range is
-   unreliable anyway, and junk values are already filtered.
-3. **Under, and the value fits even the lowest range** (`v < 0.9 × R[0]`, in practice a short or a very low value):
-   switch to `R[0]` at once, on one reading, as MooshRevolt does for every down step. This skips rule 4's
-   `DOWN_COUNT` and ohms guard, because a short can't cause hunting: it reads the same on the lowest range, and a
-   value below `0.9 × R[0]` can never meet the up rule there. It also releases a hunting lock (a change of more than
-   20 %, 5.5).
-   This keeps continuity fast: a short on 10 MΩ shows on 1 kΩ after one reading plus the switch (about 0.7 s
-   instead of about 1.5 s).
-4. **Under:** count consecutive under-readings. After `DOWN_COUNT = 3`, switch to `H(v_last)`, provided that:
-   - the ohms guard allows it: no down step within `DOWN_GUARD = 1.0 s` of an up step, unless this is the "correction"
-     after a clip jump;
-   - and no hunting lock forbids it (5.5).
-5. **Otherwise:** reset the under counter.
+Decisions run in the main loop, not in the BLE callback, and **one switch at a time across both channels** (5.7).
+
+In **ACQUIRING**, the first settled reading:
+- is a **no measurement** (`OVLD` on the top range, negative resistance): stay, no switch;
+- otherwise: switch to `H(v)` if it differs, then TRACKING.
+- **Floor after a clip jump:** if ACQUIRING was entered by a clip jump from range `c`, the target is `max(H(v), c+1)`.
+  Whatever clipped on `c` doesn't belong on `c`, so for a linear input this changes nothing. For a nonlinear part it
+  prevents a loop without hysteresis: clip on `c` → top → `H(v)` = `c` → clip again (the Intersil note's "rocking").
+  If the input really has become smaller, rule 5 brings it down normally from `c+1`.
+
+In **TRACKING**, in this order:
+1. **No measurement:** no switch, reset the counters, go to ACQUIRING. The next valid reading acquires at once
+   (connecting a resistor after open probes: one reading, not `DOWN_COUNT`).
+2. **Clip suspect** (`v > CLIP × R[i]`, `i < n-1`): switch to the **top range** at once, on one reading, then
+   ACQUIRING with `SETTLE_AFTER_CLIP`. For resistance this is zombu4's saturation jump. For voltage the top range is
+   the next one anyway. A clipped value carries no magnitude, so the top range is the one place that can measure it.
+3. **Over, not a clip suspect** (`UP × R[i] < v ≤ CLIP × R[i]`): after `UP_COUNT = 2` consecutive over-readings,
+   switch one range up (`i+1`, which equals `H(v)` for 10× ranges). The second reading costs about 0.36 s, but guards
+   against a single spurious large value (a misparsed packet); a real overload is caught by rule 2 at once.
+4. **Short (resistance only):** `v < SHORT × R[0]` with `SHORT = 0.1` (≈ 100 Ω) and `i > 0`: switch to `R[0]` at
+   once, on one reading. A short can't cause hunting: it reads the same on the lowest range, far below its up rule.
+   This keeps continuity fast while there is no separate Continuity mode (5.7). It deliberately doesn't apply to
+   voltage, which would otherwise lose `DOWN_COUNT` below 54 V.
+5. **Under:** after `DOWN_COUNT = 3` consecutive under-readings, switch to `H(v_last)`.
+6. **Otherwise:** reset the over and under counters.
 
 A switch goes through `_reconfiguring`: blank, write `RANGE_I`, wait for the acknowledgement, then SETTLING.
 
-### 5.4 Over-range display on the top range
+*Removed in the review:* the 1 s ohms guard after an up step. With `DOWN_COUNT = 3`, a step down needs at least 1.1 s of
+readings after an up step at the smallest depth (32), so the guard never applied. The direct "up to `H(v)`" rule is
+also gone: for 10× ranges it always meant one step.
 
-**One indication, `OVLD`, in every mode and range** (§3.1: HP's `OVLD`, Fluke's `OL`; "OUT OF RANGE" as in the iOS app is too long for the reading field). It replaces the app's current `OVER`/`OPEN`: a meter can't
-tell an open circuit from a value above the range, and `OPEN` claimed exactly that. In manual range below the top, the
-status line adds a hint that S or V selects a higher range. Negative over-range shows as `-OVLD`, as on many meters. A
-resistance below −5 % of the range also shows `OVLD` (principle 10).
+### 5.4 Over-range display
+
+**One indication, `OVLD`, in every mode and range** (§3.1: HP's `OVLD`, Fluke's `OL`; "OUT OF RANGE" as in the iOS app
+is too long for the reading field). It replaced the app's earlier `OVER`/`OPEN`: a meter can't tell an open circuit
+from a value above the range, and `OPEN` claimed exactly that. In manual range below the top, the status line adds a
+hint that S or V selects a higher range. Negative over-range shows as `-OVLD` where the sign means something (voltage,
+current). A resistance below −5 % of the range also shows `OVLD` (principle 10). *(Done on `review-fixes`, commit
+"Show OVLD for every over-range instead of OVER/OPEN".)*
 
 With auto on and the top range reached, `OVLD` is shown above the display cutoff (resistance 1.1 ×, others 1.32 ×). It
 is cleared only below `cutoff × 108.3/110` (principle 8). Below the top range, auto switches up instead, so the
 over-range only shows during the switch, as `---`.
 
-Changing `OVER`/`OPEN` to `OVLD` touches code already on `review-fixes` (commit "Don't show a clipped resistance as a
-reading; OVER vs OPEN"). It's done there as a separate commit, independent of autoranging.
+### 5.5 Hunting lock (deferred)
 
-### 5.5 Hunting lock
-
-Keep the last range changes with their times. If within `HUNT_WINDOW = 10 s` the range has reversed direction twice
-(A→B→A→B), lock on the **higher** of the two ranges. The higher range shows a valid reading at lower resolution, and the
-lower one would clip. While locked:
-- down steps are refused;
-- up steps are still allowed, since overload always wins;
-- the range label shows `[AUTO 10kΩ, held]`.
-
-The lock is released when:
-- the reading changes more than 20 % from the first settled reading after the lock (another part was connected);
-- clipping or `OVLD` appears (probes removed);
-- a manual range change, a mode change, or auto being turned off and on.
-
-*(Release conditions after zombu4 `antihunt.s:5-36`.)*
+Not in the first version (principle 7, decision 14). If the measurements show hunting (Appendix A9, and a diode or LED
+on the Mooshimeter itself), the sketch is: when the range reverses direction twice within 10 s (A→B→A→B), hold the
+higher range; down steps are refused, up steps still allowed; the label shows `[AUTO 10kΩ, held]`; release on a change
+of more than 20 % from the first settled reading after the lock, on `OVLD`, on a manual action or a mode change.
+*(After zombu4 `antihunt.s:5-36`.)*
 
 ### 5.6 Starting range
 
@@ -326,7 +332,8 @@ return to auto on range 0, and Mooshim Android resets `RANGE_I` to 0 on every in
 
 So:
 - **Voltage:** 600 V gives a valid first reading for any input up to its limit, and then goes to 60 V if `v < 54 V`.
-- **Resistance:** open probes show `OVLD` immediately on 10 MΩ. A connected resistor goes straight to its range.
+- **Resistance:** open probes show `OVLD` immediately on 10 MΩ, and the meter stays in ACQUIRING. A resistor
+  connected later goes straight to its range on its first reading.
 - **Safety:** whether the 60 V range is less safe than 600 V at high voltage, or only clips, isn't known. Starting on
   600 V avoids the question.
 
@@ -360,8 +367,22 @@ This changes today's start, which is 60 V and 10 kΩ.
   Follow MooshRevolt for the details: beep below 50 Ω
   (comparable to Fluke's 25-70 Ω; `meter_reading.dart:5-15`), on the magnitude, since shorted probes read about
   −1 Ω. While the beep is on, **lock the 1 kΩ range** (`device_screen.dart:108-112`), so the beep doesn't wait for
-  autoranging. Until then, rule 3 of 5.3 keeps shorts fast.
+  autoranging. Until then, rule 4 of 5.3 keeps shorts fast.
+- **Concurrency.** Readings arrive in a synchronous BLE callback; switches are asynchronous writes. So:
+  - the callback only records the reading; decisions run in the main loop;
+  - **one switch at a time across both channels** (as MooshRevolt does): a decision waits while any switch is in
+    SWITCHING or SETTLING;
+  - a manual key (S/s, V/v, `A`/`W`, M/m) wins: it cancels a pending auto decision for that channel, waits for an
+    in-flight write to be acknowledged, and then applies itself.
+- **Channel coupling (to measure, §9).** Both channels come from one ADC with one sample buffer, so a `RANGE_I` write
+  on one channel probably restarts the other channel's window too, and `SAMPLING:DEPTH` (`FAST_SEARCH`) is global. If
+  the measurement confirms it, a switch on either channel also puts the **other** channel through SETTLING, so its
+  reading right after the switch isn't used for a decision or logged. `FAST_SEARCH` then also changes the other
+  channel's averaging for a moment, which the CSV's depth column shows.
 - **Zero/REL (future):** decide on `value + offset` (principle 11).
+- **AC measurements (future, not covered).** These rules are for DC (MEAN) readings. With RMS, the waveform's peaks clip
+  before the RMS value reaches the range: a sine at 0.8 × the range already peaks at 1.13 ×. AC needs its own up
+  threshold (or clip detection on the buffer), so these thresholds must not be reused for AC as they are.
 - **HOLD/REL/MIN-MAX:** not in the app yet. When they arrive, they freeze autoranging and restore it afterwards (zombu4).
 - **Fast search depth (to be tested, see §9):** at a large depth a reading takes long (depth 256 at 125 Hz is 2 s per
   reading), which makes acquiring and switching slow.
@@ -382,57 +403,58 @@ This changes today's start, which is 60 V and 10 kΩ.
 |---|---|---|
 | `UP` | 1.1 | Mooshim and 121GW. Below every measured clip level (≥ 1.255) |
 | `DOWN_HEADROOM` | 0.9 | Mooshim. 10 % room in the lower range |
-| `CLIP` | 1.2 | between `UP` and the lowest measured clip (1.255). A real reading 1.1-1.2 × FS still gets a direct target |
-| `DOWN_COUNT` | 3 readings | about 1 s at depth 32. Fast enough, and filters noise near the threshold |
-| `DOWN_GUARD` | 1.0 s | ohms guard of v2.05 and zombu4, with zombu4's exception for the correction after a clip jump |
+| `CLIP` | 1.2 | between `UP` and the lowest measured clip (1.255): above it, the value may be the clip level |
+| `UP_COUNT` | 2 readings (normal over-range only) | a deliberate choice (decision 15): guards against one spurious large value, costs about 0.36 s. Clip suspects act on one reading |
+| `DOWN_COUNT` | 3 readings | about 1.1 s at depth 32. Only for a measurement that drifts down; acquiring and shorts don't wait |
+| `SHORT` | 0.1 × `R[0]` (≈ 100 Ω), resistance only | well inside the lowest range: a short or near-short, which can't hunt (5.3 rule 4) |
 | `SETTLE_READINGS` | 1 (1 MΩ/10 MΩ: 2, until measured); a reading counts only if it arrives ≥ 1 sample period after the acknowledgement | §2 measurement at low ranges. High ohms: small test current, so RC settling is slower |
 | `SETTLE_AFTER_CLIP` | 1 extra reading, until measured (0 if the measurement shows no after-effect) | principle 3: Intersil DMM note, a skewed reading after an overload causes rocking between ranges |
-| `HUNT_WINDOW` | 10 s, 2 reversals | zombu4 locks after 2 repeats |
-| `HUNT_RELEASE` | 20 % change | zombu4 |
 | OL clear | `cutoff × 108.3/110` | 121GW |
-| Negative resistance OL | below −0.05 × FS | MooshRevolt (principle 10) |
-| Short fast-path | `v < 0.9 × R[0]`, one reading | MooshRevolt's single-reading down step, limited to shorts (5.3 rule 3) |
+| Negative resistance | below −0.05 × FS: `OVLD`, no measurement | MooshRevolt (principle 10) |
 | `SEARCH_DEPTH` | 32 | the shortest sample buffer: about 0.26 s per reading at 125 Hz |
 | `FAST_SEARCH` | on, if the live tests confirm it (§9) | see 5.7 |
 
-Everything is a module constant, so it can be tuned after the live tests.
+*Removed in the review:* `DOWN_GUARD` (never applied, 5.3) and the hunting-lock parameters (deferred, 5.5).
 
-## 7. Expected timing (depth 32, about 0.36 s per reading)
+Everything is a module constant, so it can be tuned after the measurements.
 
-| Scenario | Mooshim app rule | This design |
-|---|---|---|
-| *For comparison, 121GW (emulator, `OPTIMIZATIONS.md:20`)* | *v2.05: open → 10 Ω 1.5 s* | *zombu4: 0.2 s* |
-| Open probes, starting on 1 kΩ | 4 steps of ≥ 0.5 s, plus possibly decisions on stale readings: about 2.5 s | starts on 10 MΩ: `OVLD` at once. From 1 kΩ (after S): one clip jump, about 0.4 s, plus about 0.4 s for `SETTLE_AFTER_CLIP` |
-| Connect 4.7 kΩ while on 10 MΩ | 3 steps down: about 2-3 s | 3 under readings, then one step to 10 kΩ: about 1.1 + 0.4 s |
-| Start Voltage with 3.3 V connected | starts on 60 V: valid at once | 600 V, then one reading to 60 V: about 0.7 s |
-| Start Voltage with 230 V connected | starts on 60 V: a clipped value first, then 600 V after the next check, about 0.5-1 s | 600 V: valid from the first reading, stays there |
-| Start Resistance with 4.7 kΩ connected | starts on 10 kΩ: valid at once (lucky); other values step one range per check | 10 MΩ, then one reading to 10 kΩ: about 0.7 s, for any value |
-| 230 V connected while tracking on 60 V | 1 step after the next check, about 0.5 s; a clipped value shown first | first reading over: jump to 600 V, about 0.4 s, plus about 0.4 s for `SETTLE_AFTER_CLIP`; `---` meanwhile |
-| Depth 256: connect 4.7 kΩ while on 10 MΩ | 3 checks at 2 s each, one step per check: about 18 s | 3 readings at 2 s: about 6 s; with `FAST_SEARCH`, after the first under reading the depth goes to 32: about 2-3 s (to be measured) |
-| Reading at 1.05 × FS with noise | stays, occasionally goes up and then stays up | same (hysteresis), with no back-and-forth thanks to `H` |
-| Probes shorted while on 10 MΩ (continuity) | 4 steps down with ≥ 0.5 s between checks: about 2 s | one reading, then straight to 1 kΩ: about 0.7 s (MooshRevolt: one reading plus its settle window, about 0.9 s) |
-| Diode in ohms mode, readings differ per range | can hunt indefinitely | locks after two reversals, about ≤ 10 s |
+## 7. Expected timing (depth 32, about 0.36 s per reading, about 0.4 s per switch)
+
+| Scenario | Mooshim app rule | MooshRevolt | This design |
+|---|---|---|---|
+| *For comparison, 121GW (emulator, `OPTIMIZATIONS.md:20`)* | *v2.05: open → 10 Ω 1.5 s* | | *zombu4: 0.2 s* |
+| Open probes, then connect 4.7 kΩ (the common case) | starts on the lowest range; 3 steps from 10 MΩ: about 2-3 s | one reading plus its settle window: about 0.9 s | ACQUIRING after `OVLD`: one reading, one switch: about 0.7 s |
+| Open probes after measuring on 1 kΩ | 4 steps up: about 2.5 s | 4 steps, each with its settle window: about 3.5 s | clip jump to 10 MΩ: about 0.4 s plus 0.4 s `SETTLE_AFTER_CLIP`: `OVLD` after about 0.8 s |
+| 900 Ω swapped for 4.7 kΩ while on 1 kΩ (clips) | 1 step: about 0.5-1 s | 1 step: about 0.9 s | clip jump to 10 MΩ, settle, acquire to 10 kΩ: about 1.6 s. Slower here; but for 470 kΩ (3 steps for them, about 2.7 s) it's the same 1.6 s |
+| Probes shorted while on 10 MΩ | 4 steps down: about 2 s | about 0.9 s | rule 4: one reading, one switch: about 0.7 s |
+| A resistance drifting down (cooling thermistor) across a boundary | steps at once | steps at once | after 3 readings: about 1.1 s + switch. Deliberately slower: this is where hunting starts |
+| Start Voltage with 3.3 V connected | starts on 60 V: valid at once | 600 V, then down: about 0.9 s | 600 V, ACQUIRING to 60 V: about 0.7 s |
+| Start Voltage with 230 V connected | a clipped value first, then 600 V: about 0.5-1 s | 600 V: valid at once | 600 V: valid at once |
+| 230 V connected while tracking on 60 V | 1 step: about 0.5 s, a clipped value shown first | 1 step: about 0.9 s | clip suspect: jump at once, plus `SETTLE_AFTER_CLIP`: about 0.8 s, `---` meanwhile |
+| Reading at 1.15 × FS (valid, over) | 1 step on the next check | 1 step | 1 step after 2 readings: about 0.8 s |
+| Reading at 1.05 × FS with noise | stays, occasionally up then stays up | same | same (hysteresis) |
+| Depth 256: open, then connect 4.7 kΩ | about 18 s | about 4.1 s | about 2.4 s; with `FAST_SEARCH` about 1 s (to be measured) |
 
 ## 8. Implementation plan
 
-1. **`src/autorange.py`:** a pure-logic class `AutoRanger(ranges, params)` with `on_reading(value, now) -> target index or None`,
-   `on_switched(now)`, `reset(start_index)` and `locked`. No BLE, no UI, so it's fully unit-testable with
-   synthetic readings and the clip values from §2.
+0. **Measure first** (§9): the reference meters (Appendix A), channel coupling, and the first reading after a clip.
+   They can change parameters and 5.7 before any code is written.
+1. **`src/autorange.py`:** a pure-logic class `AutoRanger(ranges, params)` with `on_reading(value, now)`,
+   `decide() -> target index or None`, `on_switched(now)`, `reset(start_index)` and the state. No BLE, no UI, so it's
+   fully unit-testable with synthetic readings and the clip values from §2.
 2. **`main.py`:**
-   - one `AutoRanger` per channel;
-   - call it from the CH1/CH2 callbacks;
-   - switches go through `_reconfiguring` (shared with S/s and V/v);
-   - the `A`/`W` keys and the `--manual` flag;
-   - starting on the top range in ACQUIRING;
+   - one `AutoRanger` per channel, fed from the CH1/CH2 callbacks;
+   - decisions in the main loop, one switch at a time across both channels (5.7);
+   - switches go through `_reconfiguring` (shared with S/s and V/v); manual keys cancel pending auto decisions;
+   - the `A`/`W` keys and the `--manual` flag; starting on the top range in ACQUIRING;
    - `FAST_SEARCH` behind its constant;
-   - range labels `[AUTO …]`;
-   - CSV range columns.
+   - range labels `[AUTO …]`; CSV range columns.
 3. **Tests:**
-   - unit tests for every rule in 5.3-5.5 (up, clip jump, down with count and guard, correction after a clip, hunting lock and
-     release, `H` stability at the edges);
+   - unit tests for every rule in 5.3 (acquire, no measurement, clip jump, over with `UP_COUNT`, short, under with
+     `DOWN_COUNT`, `H` stability at the edges, negative resistance) and for the one-switch-at-a-time rule;
    - replay tests with recorded reading sequences.
-4. **Live tests on the meter** (like `../live_tests/inproc.py`): open probes → `OVLD` time; S to 1 kΩ with auto → jump; timing of
-   every scenario in §7; and with the user, a real resistor, a capacitor in parallel and a diode.
+4. **Live tests on the meter** (like `../live_tests/inproc.py`): every scenario in §7, and with the user a real resistor,
+   a capacitor in parallel and a diode.
 
 ## 9. Decisions and remaining measurements
 
@@ -449,8 +471,18 @@ Agreed with the user on 2026-11-28:
 | 7 | Over-range indication | **`OVLD` everywhere** (`-OVLD` for negative), no `OPEN`/`OVER`: a meter can't tell an open circuit from a value above the range. A separate commit on `review-fixes` (5.4) |
 | 8 | Range keys | **Keep the bench convention:** S/s and V/v switch to manual and step at once; `A`/`W` freezes or returns to auto (5.7) |
 | 9 | Continuity | **A separate future mode** with a fixed range, as on a Fluke. The short fast-path stays as a fallback (5.3, 5.7) |
+| 10 | After a critical review (2026-12-02): acquiring | **Acquire at once after no measurement:** start, `OVLD`/open, negative resistance, a clip jump (principle 1, 5.2). Makes "open probes, then a resistor" fast |
+| 11 | Short fast-path | **Resistance only, below 0.1 × `R[0]`** (5.3 rule 4), so voltage keeps `DOWN_COUNT` |
+| 12 | Channels | **One switch at a time across both channels**; the other channel settles too if coupling is confirmed (5.7) |
+| 13 | Negative resistance | **No range decisions** on it: no measurement (5.1) |
+| 14 | Hunting lock | **Deferred** until measurements show hunting (5.5). The ohms guard is removed: it never applied (5.3) |
+| 15 | Going up | **One step after 2 readings** for a normal over-range; a clip suspect jumps at once (5.3 rules 2-3) |
+| 16 | AC | **Not covered** by these rules; AC needs its own thresholds (5.7) |
+| 17 | Acquiring after a clip jump | **Never lower than one above the clipped range** (5.3): stops a clip → top → back loop on nonlinear parts, without a hunting lock |
 
-Still to measure, with the user:
+Still to measure, with the user (before building, §8 step 0):
+- **channel coupling:** after a `RANGE_I` write on CH2, are CH1's next readings affected (a gap, a restarted window, a
+  mixed value)? And after a depth change? Sets 5.7;
 - **the reference meters HP 3478A and Brymen BM869s** (Appendix A): their switch points, hysteresis, switch times,
   display while switching, open-probe and overload behaviour, range keys and hunting. They check `UP`,
   `DOWN_HEADROOM`, `DOWN_COUNT`, the hysteresis and 3.1;
@@ -490,7 +522,7 @@ timestamps make A1 and A2 exact, but everything can also be done by eye and came
 | A5 | **Overload in manual range and its hysteresis** | DC V, *manual* lowest range (3478A: 3 V). Raise slowly until `OVLD` (3478A) or `OL` (BM869s), then lower slowly | the value where `OVLD` appears and where it disappears | principle 8 (OL hysteresis) |
 | A6 | **Resistance from open** | Ω, auto. Open probes, then connect each resistor in turn (4.7 kΩ ... 4.7 MΩ), then open again | final range, time to a stable reading, steps on the way, what open probes show | 5.3, `OVLD` |
 | A7 | **Resistance near a boundary** | Ω, auto, decade box near a range's 10 % and 100 % points, stepping slowly up and down | switch points up and down, any flip-flopping | `UP`, `DOWN_HEADROOM` for Ω |
-| A8 | **Short on a high range** | Ω, auto, from open (top range): short the probes | time until the display shows a stable near-0 Ω | 5.3 rule 3 |
+| A8 | **Short on a high range** | Ω, auto, from open (top range): short the probes | time until the display shows a stable near-0 Ω | 5.3 rule 4 |
 | A9 | **Hunting** | Ω, auto: the diode (both ways), the LED, and the capacitor (charging) | does it keep switching? does it settle, how long, on which range? | 5.5 hunting lock |
 | A10 | **Range keys** | in auto: press range up/down (3478A) or RANGE (BM869s) once, twice; hold | does the first press freeze or step? wrap? how to return to auto? | 5.7, 3.1 |
 | A11 | **Continuity (BM869s)** | continuity function: slowly vary a decade box around the beep point; tap the probes briefly | beep threshold, response time, latched beep for short contacts | 5.7 continuity mode |

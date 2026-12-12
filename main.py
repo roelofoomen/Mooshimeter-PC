@@ -182,10 +182,8 @@ class MooshimeterTerminal:
              'unsigned': True, 'beep': True},
         ]
         self.current_ch1_mode = 0
-        # Per channel ('ch1'/'ch2'): False while mode, range or sampling
-        # commands are in flight, see _reconfiguring
-        self.accepting = {'ch1': True, 'ch2': True}
-        self._reconfig_depth = {'ch1': 0, 'ch2': 0}  # Nesting of _reconfiguring
+        # Per channel ('ch1'/'ch2'): open _reconfiguring blocks, see accepting
+        self._reconfig_depth = {'ch1': 0, 'ch2': 0}
         # CH2 always measures voltage; 'analysis' as in ch1_modes.
         # 'linear_limits' maps a range's full scale to the (negative, positive)
         # input in volts where the ADC leaves its linear range: ADS1292
@@ -362,10 +360,28 @@ class MooshimeterTerminal:
         node = self.mooshimeter.tree.get_node_at_longname(longname)
         return [(format_range(float(c.name), unit), float(c.name)) for c in node.children]
     
-    def _ch1_range(self):
-        """(label, limit) of the selected CH1 range, or None if the mode has none."""
-        mode = self.ch1_modes[self.current_ch1_mode]
-        return mode['ranges'][mode['range']] if 'range' in mode else None
+    def _mode(self, channel: str):
+        """The selected mode of 'ch1' or 'ch2'."""
+        return self.ch1_modes[self.current_ch1_mode] if channel == 'ch1' else self.ch2_mode
+
+    def _range(self, channel: str):
+        """(label, limit) of the channel's selected range, or None if it has none."""
+        if channel == 'ch1':
+            mode = self._mode('ch1')
+            return mode['ranges'][mode['range']] if 'range' in mode else None
+        return self.ch2_ranges[self.current_voltage_range_idx] if self.ch2_ranges else None
+
+    def _has_higher_range(self, channel: str) -> bool:
+        if channel == 'ch1':
+            mode = self._mode('ch1')
+            return 'range' in mode and mode['range'] < len(mode.get('ranges', [])) - 1
+        return self.current_voltage_range_idx < len(self.ch2_ranges) - 1
+
+    @property
+    def accepting(self) -> dict:
+        """Per channel: False while mode, range or sampling commands are in
+        flight (see _reconfiguring), when its samples are dropped."""
+        return {channel: not depth for channel, depth in self._reconfig_depth.items()}
     
     @contextlib.asynccontextmanager
     async def _reconfiguring(self, *channels: str):
@@ -380,15 +396,12 @@ class MooshimeterTerminal:
         """
         for channel in channels:
             self._reconfig_depth[channel] += 1
-            self.accepting[channel] = False
             setattr(self, f'{channel}_value', None)
         try:
             yield
         finally:
             for channel in channels:
                 self._reconfig_depth[channel] -= 1
-                if not self._reconfig_depth[channel]:
-                    self.accepting[channel] = True
 
     @property
     def sample_rate(self) -> str:
@@ -400,8 +413,7 @@ class MooshimeterTerminal:
 
     def _any_ac(self) -> bool:
         """Whether CH2 or the selected CH1 mode measures AC."""
-        return any(mode.get('analysis') == 'RMS'
-                   for mode in (self.ch2_mode, self.ch1_modes[self.current_ch1_mode]))
+        return self._is_ac(self._mode('ch1')) or self._is_ac(self._mode('ch2'))
 
     def _choose_auto_sampling(self):
         """Set the automatic rate/depth for AC or DC; (rate changed, depth changed)."""
@@ -449,9 +461,14 @@ class MooshimeterTerminal:
     # Labels and units follow the selected mode: as soon as a key changes it,
     # next to the '---' shown until the meter has acknowledged the change
     @staticmethod
-    def _label(mode) -> str:
+    def _is_ac(mode) -> bool:
+        """Whether the mode measures RMS (AC) rather than MEAN (DC)."""
+        return mode.get('analysis') == 'RMS'
+
+    @classmethod
+    def _label(cls, mode) -> str:
         """Mode label, e.g. 'Voltage AC' while the mode measures RMS."""
-        return f"{mode['name']} AC" if mode.get('analysis') == 'RMS' else mode['name']
+        return f"{mode['name']} AC" if cls._is_ac(mode) else mode['name']
 
     @property
     def ch1_label(self) -> str:
@@ -800,19 +817,23 @@ class MooshimeterTerminal:
             print("Waiting for samples... (if counter doesn't increment, callbacks aren't firing)")
         await asyncio.sleep(0.5)
     
-    @staticmethod
-    def _overloaded(value, limit, over_factor=OVER_RANGE_FACTOR, unsigned=False, bounds=None):
-        """Whether value is past the range: above over_factor x the limit,
-        (for resistance-like unsigned modes) below -5 % of it, which means an
-        external voltage drives the probes rather than a real reading, or
-        outside bounds (the ADC's linear range, see _linear_bounds)."""
-        if value is None or limit is None:
+    def _overloaded(self, channel: str, external_voltage: bool = True) -> bool:
+        """Whether the channel's value is past its range: above the mode's
+        over_factor x the limit, or outside the ADC's linear range
+        (_linear_bounds). With external_voltage, also a resistance-like
+        unsigned reading below -5 % of the limit: an external voltage drives
+        the probes rather than a real reading."""
+        value, mode, rng = getattr(self, f'{channel}_value'), self._mode(channel), self._range(channel)
+        if value is None or rng is None:
             return False
-        return (abs(value) > over_factor * limit or (unsigned and value < NEGATIVE_OVERLOAD * limit)
-                or (bounds is not None and not bounds[0] < value < bounds[1]))
+        limit = rng[1]
+        bounds = self._linear_bounds(mode, limit)
+        return (abs(value) > mode.get('over_factor', OVER_RANGE_FACTOR) * limit
+                or (bounds is not None and not bounds[0] < value < bounds[1])
+                or (external_voltage and mode.get('unsigned', False) and value < NEGATIVE_OVERLOAD * limit))
 
-    @staticmethod
-    def _linear_bounds(mode, limit):
+    @classmethod
+    def _linear_bounds(cls, mode, limit):
         """(low, high) readings within the ADC's linear range on this range,
         or None if the mode has no limits for it. In AC (RMS) a sine without
         DC offset is assumed: its peaks reach sqrt(2) x the reading."""
@@ -820,33 +841,22 @@ class MooshimeterTerminal:
         if limits is None:
             return None
         neg, pos = limits
-        if mode.get('analysis') == 'RMS':
+        if cls._is_ac(mode):
             peak = min(-neg, pos) / math.sqrt(2)
             return -peak, peak
         return neg, pos
-
-    def _channel_view(self, channel: str):
-        """(mode, range full scale or None) of 'ch1' or 'ch2'."""
-        if channel == 'ch1':
-            rng = self._ch1_range()
-            return self.ch1_modes[self.current_ch1_mode], rng[1] if rng else None
-        rng = self.ch2_ranges[self.current_voltage_range_idx] if self.ch2_ranges else None
-        return self.ch2_mode, rng[1] if rng else None
 
     def _reading_state(self, channel: str) -> str:
         """'' for no value or a normal reading, 'OVLD' past the range, or
         '-OVLD' for a negative overload where the sign means something.
         Decides the display and the CSV flags."""
-        mode, limit = self._channel_view(channel)
-        value = getattr(self, f'{channel}_value')
-        unsigned = mode.get('unsigned', False)
-        if not self._overloaded(value, limit, mode.get('over_factor', OVER_RANGE_FACTOR), unsigned,
-                                bounds=self._linear_bounds(mode, limit)):
+        if not self._overloaded(channel):
             return ''
-        return '-OVLD' if value < 0 and not unsigned else 'OVLD'
+        signed = not self._mode(channel).get('unsigned', False)
+        return '-OVLD' if signed and getattr(self, f'{channel}_value') < 0 else 'OVLD'
 
     @staticmethod
-    def _format_reading(value, limit, unit, color, state=''):
+    def _format_reading(value, limit, unit, color, state):
         """Fixed-width reading and its unit, e.g. ('    1.2642', 'MΩ').
 
         The value is scaled to the range's prefix so it always fits the
@@ -861,20 +871,12 @@ class MooshimeterTerminal:
         return f"{Colors.BOLD}{color}{value / factor:>10.4f}{Colors.RESET}", prefix + unit
     
     def _overload_hint(self):
-        """Status hint while a channel's value is too large for its range and a
-        higher range exists. (A negative resistance isn't helped by a higher
-        range, so only the magnitude counts here.)"""
-        mode = self.ch1_modes[self.current_ch1_mode]
-        rng = self._ch1_range()
-        if (rng and mode['range'] < len(mode.get('ranges', [])) - 1
-                and self._overloaded(self.ch1_value, rng[1], mode.get('over_factor', OVER_RANGE_FACTOR),
-                                     bounds=self._linear_bounds(mode, rng[1]))):
-            return "CH1 overload: press S for a higher range"
-        idx = self.current_voltage_range_idx
-        if (self.ch2_ranges and idx < len(self.ch2_ranges) - 1
-                and self._overloaded(self.ch2_value, self.ch2_ranges[idx][1],
-                                     bounds=self._linear_bounds(self.ch2_mode, self.ch2_ranges[idx][1]))):
-            return "CH2 overload: press V for a higher range"
+        """Status hint while a channel is overloaded and a higher range exists.
+        (A resistance driven negative by an external voltage isn't helped by a
+        higher range, so that case gives no hint.)"""
+        for channel, key in (('ch1', 'S'), ('ch2', 'V')):
+            if self._has_higher_range(channel) and self._overloaded(channel, external_voltage=False):
+                return f"{channel.upper()} overload: press {key} for a higher range"
         return None
     
     def display_readings(self):
@@ -882,11 +884,10 @@ class MooshimeterTerminal:
         if self.status_message and time.time() > self.status_expires:
             self.status_message = ""
             self.status_tag = None
-        ch1_rng = self._ch1_range()
+        ch1_rng, ch2_rng = self._range('ch1'), self._range('ch2')
         ch1_str, ch1_unit = self._format_reading(
             self.ch1_value, ch1_rng[1] if ch1_rng else None, self.ch1_unit, Colors.CYAN,
             self._reading_state('ch1'))
-        ch2_rng = self.ch2_ranges[self.current_voltage_range_idx] if self.ch2_ranges else None
         ch2_str, ch2_unit = self._format_reading(
             self.ch2_value, ch2_rng[1] if ch2_rng else None, self.ch2_unit, Colors.GREEN,
             self._reading_state('ch2'))

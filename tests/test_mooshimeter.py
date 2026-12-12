@@ -35,6 +35,11 @@ class FakePeripheral:
         self.writes.append(bytes(data))
 
 
+def load_tree(meter):
+    """Load the captured config tree into a Mooshimeter, as if read from the meter."""
+    meter.tree.get_node_at_longname('ADMIN:TREE').notification_handler(meter, fixture_tree())
+
+
 def flt(value):
     return list(struct.pack('<f', value))
 
@@ -45,7 +50,7 @@ class MeterTestCase(unittest.TestCase):
         asyncio.set_event_loop(self.loop)
         self.peripheral = FakePeripheral()
         self.meter = Mooshimeter(self.peripheral)
-        self.meter.tree.get_node_at_longname('ADMIN:TREE').notification_handler(self.meter, fixture_tree())
+        load_tree(self.meter)
         self.ch1 = self.code('CH1:VALUE')
         self.values = []
         self.meter.attach_callback('CH1:VALUE', lambda m, v: self.values.append(round(v, 4)))

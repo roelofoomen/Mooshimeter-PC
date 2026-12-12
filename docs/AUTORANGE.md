@@ -383,6 +383,10 @@ This changes today's start, which is 60 V and 10 kΩ.
 - **AC measurements (future, not covered).** These rules are for DC (MEAN) readings. With RMS, the waveform's peaks clip
   before the RMS value reaches the range: a sine at 0.8 × the range already peaks at 1.13 ×. AC needs its own up
   threshold (or clip detection on the buffer), so these thresholds must not be reused for AC as they are.
+  - The terminal's `_linear_bounds` gives that point, in DC and AC: where the input leaves the ADC's linear range
+    (ADS1292 equation 5), e.g. 45.3 V RMS on the 60 V range. Reuse it as the over-range point.
+  - In DC too: the 60 V range's negative limit (−64.1 V) lies inside the up threshold (66 V), so a reading between
+    −64.1 V and −66 V is unguaranteed and must also count as over range.
 - **HOLD/REL/MIN-MAX:** not in the app yet. When they arrive, they freeze autoranging and restore it afterwards (zombu4).
 - **Fast search depth (to be tested, see §9):** at a large depth a reading takes long (depth 256 at 125 Hz is 2 s per
   reading), which makes acquiring and switching slow.

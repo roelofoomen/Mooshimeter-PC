@@ -11,7 +11,7 @@ from unittest import mock
 
 import main
 from src.mooshimeter import Mooshimeter
-from tests.test_mooshimeter import FIXTURE, FakePeripheral
+from tests.test_mooshimeter import FakePeripheral, load_tree
 
 
 class TerminalHarness:
@@ -25,8 +25,7 @@ class TerminalHarness:
         peripheral = FakePeripheral()
         peripheral.can_read_rssi = True
         meter = Mooshimeter(peripheral)
-        with open(FIXTURE, 'rb') as f:
-            meter.tree.get_node_at_longname('ADMIN:TREE').notification_handler(meter, list(f.read()))
+        load_tree(meter)
         self.meter = meter
         self.t.mooshimeter = meter
 

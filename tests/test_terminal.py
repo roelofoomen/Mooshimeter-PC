@@ -151,5 +151,66 @@ class AutoSamplingTests(TerminalTestCase):
         self.assertNotIn('Rate: 250 Hz auto', screen)
 
 
+class LinearRangeTests(TerminalTestCase):
+    def test_linear_bounds(self):
+        ch2 = self.t.ch2_mode
+        for limit, analysis, expected in ((60.0, 'MEAN', (-64.1, 101.0)), (60.0, 'RMS', (-45.33, 45.33)),
+                                          (600.0, 'MEAN', (-919.2, 1447.0)), (600.0, 'RMS', (-649.97, 649.97))):
+            ch2['analysis'] = analysis
+            bounds = self.t._linear_bounds(ch2, limit)
+            for got, want in zip(bounds, expected):
+                self.assertAlmostEqual(got, want, places=2, msg=(limit, analysis))
+        self.assertIsNone(self.t._linear_bounds(self.t.ch1_modes[0], 10.0))
+
+    def test_dc_negative_limit(self):
+        self.t.ch2_value = -65.0
+        self.assertIn('-OVLD', self.line('CH2'))
+        self.assertEqual(self.t._overload_hint(), "CH2 overload: press V for a higher range")
+
+    def test_dc_just_inside(self):
+        self.t.ch2_value = -64.0
+        self.assertIn('-64.0000', self.line('CH2'))
+
+    def test_dc_positive_unchanged(self):
+        self.t.ch2_value = 79.0
+        self.assertIn('79.0000', self.line('CH2'))
+        self.t.ch2_value = 79.3  # The 1.32 x rule still decides: 79.2 V
+        self.assertIn('OVLD', self.line('CH2'))
+
+    def test_ac_60v_overload(self):
+        self.press('2')
+        self.t.ch2_value = 46.0
+        self.assertIn('OVLD', self.line('CH2'))
+        self.assertNotIn('-OVLD', self.line('CH2'))
+        self.assertEqual(self.t._overload_hint(), "CH2 overload: press V for a higher range")
+
+    def test_ac_inside(self):
+        self.press('2')
+        self.t.ch2_value = 45.0
+        self.assertIn('45.0000', self.line('CH2'))
+
+    def test_dc_unchanged(self):
+        self.t.ch2_value = 55.0
+        self.assertIn('55.0000', self.line('CH2'))
+        self.assertIsNone(self.t._overload_hint())
+
+    def test_resistance_unchanged(self):
+        self.press('M')  # Resistance, 10 kOhm
+        self.t.ch1_value = -1000.0
+        line = self.line('CH1')
+        self.assertIn('OVLD', line)
+        self.assertNotIn('-OVLD', line)
+        self.assertIsNone(self.t._overload_hint())
+
+    def test_csv_flags(self):
+        self.assertTrue(main.CSV_HEADER.endswith(',CH1_Flag,CH2_Flag\n'))
+        self.t.logging_enabled = True
+        self.t.log_file = io.StringIO()
+        self.press('2')
+        self.h.callbacks['CH2:VALUE'](self.h.meter, 46.0)
+        self.h.callbacks['CH1:VALUE'](self.h.meter, 0.5)
+        self.assertTrue(self.t.log_file.getvalue().endswith(',,OVLD\n'), self.t.log_file.getvalue())
+
+
 if __name__ == '__main__':
     unittest.main()

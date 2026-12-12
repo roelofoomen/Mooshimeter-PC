@@ -91,6 +91,10 @@ The display shows current ranges in brackets:
   above the range, so open probes show **OVLD** too. When a higher range exists, the status line says which key selects
   it (**S** for CH1, **V** for CH2). A negative voltage or current past the range shows **-OVLD**. A resistance well
   below zero (under −5 % of the range) also shows **OVLD**: an external voltage is driving the probes
+- **Voltage limits from the ADC:** on the 60V range, readings are only guaranteed down to −64.1 V (the ADC's linear
+  input range), so **-OVLD** shows from there. In AC, **OVLD** shows from 45.3 V RMS on 60V (the manual's 45 V AC
+  range) and from 650 V RMS on 600V. That assumes a sine (peaks at √2 × the RMS value) without a DC offset: peakier
+  waveforms clip earlier, and with an offset the meter's AC reading includes the DC part and the peaks shift
 
 Values are shown in the range's unit, e.g. `4.7002 kΩ` on the 10kΩ range.
 
@@ -103,11 +107,11 @@ mooshimeter_log_20260202_143022.csv
 
 CSV format:
 ```csv
-Sample,Timestamp,Rate_Hz,Depth_samples,CH1_Mode,CH1_Value,CH1_Unit,CH2_Mode,CH2_Value,CH2_Unit
-1,2026-02-02 14:30:22.123,1000,32,Current,0.0024,A,Voltage,3.3012,V
-2,2026-02-02 14:30:22.155,1000,32,Current,0.0025,A,Voltage,3.2998,V
-3,2026-02-02 14:30:22.187,1000,32,Current,0.0026,A,Voltage,3.3005,V
-4,2026-02-02 14:30:22.219,2000,32,Resistance,1012.5,Ω,Voltage,3.3001,V
+Sample,Timestamp,Rate_Hz,Depth_samples,CH1_Mode,CH1_Value,CH1_Unit,CH2_Mode,CH2_Value,CH2_Unit,CH1_Flag,CH2_Flag
+1,2026-02-02 14:30:22.123,125,32,Current,0.0024,A,Voltage,3.3012,V,,
+2,2026-02-02 14:30:22.483,125,32,Current,0.0025,A,Voltage,3.2998,V,,
+3,2026-02-02 14:30:22.843,125,32,Current,0.0026,A,Voltage,-66.2041,V,,-OVLD
+4,2026-02-02 14:30:23.203,125,32,Resistance,1012.5,Ω,Voltage,3.3001,V,,
 ...
 ```
 
@@ -119,6 +123,8 @@ Sample,Timestamp,Rate_Hz,Depth_samples,CH1_Mode,CH1_Value,CH1_Unit,CH2_Mode,CH2_
 - **CH1_Mode/CH2_Mode**: Measurement mode of each channel for this row (CH1 can change with **M** while logging)
 - **CH1_Value/CH2_Value**: Measurement values
 - **CH1_Unit/CH2_Unit**: Unit of each value
+- **CH1_Flag/CH2_Flag**: Empty for a normal reading, `OVLD` or `-OVLD` where the display shows them. The value column
+  keeps the meter's raw value either way
 
 **Important Notes:**
 - Rate and depth are logged **per sample** so changes during logging are captured accurately

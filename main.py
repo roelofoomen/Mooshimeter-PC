@@ -146,9 +146,10 @@ class MooshimeterTerminal:
         # nodes (CH1:MAPPING:<mapping>, SHARED:<shared>); their chooser indexes
         # and range lists are read from the meter's tree in configure_meter.
         # 'range' is the selected index into that list; modes without it have
-        # no range label or over-range check.
+        # no range label or over-range check. 'ac' modes can measure AC (RMS)
+        # as well; the others always measure DC (MEAN).
         self.ch1_modes = [
-            {'name': 'Current', 'unit': 'A', 'mapping': 'CURRENT', 'range': 0},
+            {'name': 'Current', 'unit': 'A', 'mapping': 'CURRENT', 'range': 0, 'ac': True},
             # With open probes the meter reports a clipped value from 1.255x the
             # range (1kΩ: 1255.08, 1MΩ: 1.264M), below the general 1.32x cutoff,
             # so resistance uses 1.1x (the official apps' autorange-up point).
@@ -166,6 +167,10 @@ class MooshimeterTerminal:
         # Per channel ('ch1'/'ch2'): False while mode or range commands are in
         # flight, see _reconfiguring
         self.accepting = {'ch1': True, 'ch2': True}
+        # Per channel: AC (RMS) selected with 1/2 instead of DC (MEAN); CH1
+        # only measures AC in modes that have 'ac'. Kept across mode switches
+        # and reconnects.
+        self.ac = {'ch1': False, 'ch2': False}
         
         # CH2 voltage ranges as (label, limit), read from the tree in configure_meter
         self.ch2_ranges = []
@@ -370,11 +375,29 @@ class MooshimeterTerminal:
             await send(f"CH1:MAPPING {mode['mapping']}")
             if 'range' in mode:
                 await send(f'CH1:RANGE_I {mode["range"]}')
-            await send('CH1:ANALYSIS 0')  # 0 = MEAN
+            await send(f"CH1:ANALYSIS {self._analysis('ch1')}")
 
-        self.ch1_label = mode['name']
+        self.ch1_label = self._label(mode['name'], 'ch1')
         self.ch1_unit = mode['unit']
     
+    def _analysis(self, channel: str) -> str:
+        """The ANALYSIS chooser child for a channel: RMS (AC) or MEAN (DC)."""
+        if channel == 'ch1' and not self.ch1_modes[self.current_ch1_mode].get('ac'):
+            return 'MEAN'
+        return 'RMS' if self.ac[channel] else 'MEAN'
+
+    def _label(self, name: str, channel: str) -> str:
+        """Mode label, e.g. 'Voltage AC' while the channel measures RMS."""
+        return f"{name} AC" if self._analysis(channel) == 'RMS' else name
+
+    async def _apply_ch2(self):
+        """Send CH2's range and analysis (it always measures voltage)."""
+        async with self._reconfiguring('ch2'):
+            await self.mooshimeter.send_command(f'CH2:RANGE_I {self.current_voltage_range_idx}')
+            await self.mooshimeter.send_command(f"CH2:ANALYSIS {self._analysis('ch2')}")
+        self.ch2_label = self._label("Voltage", 'ch2')
+        self.ch2_unit = "V"
+
     async def _reconnect(self, status) -> bool:
         """One reconnect attempt; True if connected and configured again.
 
@@ -472,6 +495,20 @@ class MooshimeterTerminal:
                 async with self._reconfiguring('ch2'):
                     await self.mooshimeter.send_command(f'CH2:RANGE_I {self.current_voltage_range_idx}')
             
+            elif key == '1':
+                # CH1 AC/DC, in modes that can measure AC
+                mode = self.ch1_modes[self.current_ch1_mode]
+                if mode.get('ac'):
+                    self.ac['ch1'] = not self.ac['ch1']
+                    await self._apply_ch1_mode()
+                else:
+                    self.notify(f"{mode['name']} has no AC: AC is for Current")
+
+            elif key == '2':
+                # CH2 AC/DC
+                self.ac['ch2'] = not self.ac['ch2']
+                await self._apply_ch2()
+
             elif key == 'L':
                 # Start logging
                 if not self.logging_enabled:
@@ -665,10 +702,7 @@ class MooshimeterTerminal:
         
         # CH2: Voltage
         await meter.send_command('CH2:MAPPING VOLTAGE')
-        await meter.send_command(f'CH2:RANGE_I {self.current_voltage_range_idx}')
-        await meter.send_command('CH2:ANALYSIS 0')  # 0=MEAN (continuous)
-        self.ch2_label = "Voltage"
-        self.ch2_unit = "V"
+        await self._apply_ch2()
         
         # Sample rate and depth: 125 Hz and 32 samples at startup, and
         # whatever was selected with R/D when reconfiguring after a reconnect
@@ -773,7 +807,7 @@ class MooshimeterTerminal:
   RSSI: {Colors.CYAN}{self.rssi:4d} dBm{Colors.RESET}{rssi_note}  Samples: {Colors.MAGENTA}{self.sample_count:6d}{Colors.RESET}
   Rate: {self.sample_rate:8s}  Depth: {self.sample_depth:4s}
 
-  {Colors.BOLD}Controls:{Colors.RESET} {Colors.GREEN}M/m{Colors.RESET}:CH1 Mode  {Colors.GREEN}S/s{Colors.RESET}:CH1 Range  {Colors.GREEN}V/v{Colors.RESET}:CH2 Range
+  {Colors.BOLD}Controls:{Colors.RESET} {Colors.GREEN}M/m{Colors.RESET}:CH1 Mode  {Colors.GREEN}S/s{Colors.RESET}:CH1 Range  {Colors.GREEN}V/v{Colors.RESET}:CH2 Range  {Colors.GREEN}1/2{Colors.RESET}:CH1/CH2 AC/DC
   {Colors.GREEN}R/r{Colors.RESET}:Rate  {Colors.GREEN}D/d{Colors.RESET}:Depth  {Colors.GREEN}L/l{Colors.RESET}:Log  {Colors.GREEN}Q{Colors.RESET}:Quit
 
   {self.status_message}

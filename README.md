@@ -60,6 +60,8 @@ Once connected, use these keyboard shortcuts:
 | **M** / **m** | Change CH1 mode (Current/Resistance/Diode) |
 | **S** / **s** | Increase/Decrease resistance range (1kΩ - 10MΩ) |
 | **V** / **v** | Switch voltage range (60V ⇄ 600V) |
+| **1** | CH1 AC ⇄ DC (Current mode only; AC shows as "Current AC") |
+| **2** | CH2 AC ⇄ DC (AC shows as "Voltage AC") |
 | **R** / **r** | Increase/Decrease sample rate |
 | **D** / **d** | Increase/Decrease sample depth |
 | **L** | Start data logging to CSV |
@@ -145,7 +147,7 @@ Press **l** (lowercase) to stop logging. A red **● RECORDING** indicator appea
   RSSI: -65 dBm  Samples:    142
   Rate: 125 Hz   Depth: 32
 
-  Controls: M/m:CH1 Mode  S/s:CH1 Range  V/v:CH2 Range
+  Controls: M/m:CH1 Mode  S/s:CH1 Range  V/v:CH2 Range  1/2:CH1/CH2 AC/DC
   R/r:Rate  D/d:Depth  L/l:Log  Q:Quit
 ```
 

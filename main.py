@@ -146,10 +146,11 @@ class MooshimeterTerminal:
         # nodes (CH1:MAPPING:<mapping>, SHARED:<shared>); their chooser indexes
         # and range lists are read from the meter's tree in configure_meter.
         # 'range' is the selected index into that list; modes without it have
-        # no range label or over-range check. 'ac' modes can measure AC (RMS)
-        # as well; the others always measure DC (MEAN).
+        # no range label or over-range check. Likewise 'analysis' is the
+        # selected ANALYSIS child, MEAN (DC) or RMS (AC), toggled with 1/2;
+        # modes without it always measure MEAN.
         self.ch1_modes = [
-            {'name': 'Current', 'unit': 'A', 'mapping': 'CURRENT', 'range': 0, 'ac': True},
+            {'name': 'Current', 'unit': 'A', 'mapping': 'CURRENT', 'range': 0, 'analysis': 'MEAN'},
             # With open probes the meter reports a clipped value from 1.255x the
             # range (1kΩ: 1255.08, 1MΩ: 1.264M), below the general 1.32x cutoff,
             # so resistance uses 1.1x (the official apps' autorange-up point).
@@ -167,10 +168,8 @@ class MooshimeterTerminal:
         # Per channel ('ch1'/'ch2'): False while mode or range commands are in
         # flight, see _reconfiguring
         self.accepting = {'ch1': True, 'ch2': True}
-        # Per channel: AC (RMS) selected with 1/2 instead of DC (MEAN); CH1
-        # only measures AC in modes that have 'ac'. Kept across mode switches
-        # and reconnects.
-        self.ac = {'ch1': False, 'ch2': False}
+        # CH2 always measures voltage; 'analysis' as in ch1_modes
+        self.ch2_mode = {'name': 'Voltage', 'unit': 'V', 'analysis': 'MEAN'}
         
         # CH2 voltage ranges as (label, limit), read from the tree in configure_meter
         self.ch2_ranges = []
@@ -375,28 +374,22 @@ class MooshimeterTerminal:
             await send(f"CH1:MAPPING {mode['mapping']}")
             if 'range' in mode:
                 await send(f'CH1:RANGE_I {mode["range"]}')
-            await send(f"CH1:ANALYSIS {self._analysis('ch1')}")
+            await send(f"CH1:ANALYSIS {mode.get('analysis', 'MEAN')}")
 
-        self.ch1_label = self._label(mode['name'], 'ch1')
+        self.ch1_label = self._label(mode)
         self.ch1_unit = mode['unit']
     
-    def _analysis(self, channel: str) -> str:
-        """The ANALYSIS chooser child for a channel: RMS (AC) or MEAN (DC)."""
-        if channel == 'ch1' and not self.ch1_modes[self.current_ch1_mode].get('ac'):
-            return 'MEAN'
-        return 'RMS' if self.ac[channel] else 'MEAN'
+    @staticmethod
+    def _label(mode) -> str:
+        """Mode label, e.g. 'Voltage AC' while the mode measures RMS."""
+        return f"{mode['name']} AC" if mode.get('analysis') == 'RMS' else mode['name']
 
-    def _label(self, name: str, channel: str) -> str:
-        """Mode label, e.g. 'Voltage AC' while the channel measures RMS."""
-        return f"{name} AC" if self._analysis(channel) == 'RMS' else name
-
-    async def _apply_ch2(self):
-        """Send CH2's range and analysis (it always measures voltage)."""
-        async with self._reconfiguring('ch2'):
-            await self.mooshimeter.send_command(f'CH2:RANGE_I {self.current_voltage_range_idx}')
-            await self.mooshimeter.send_command(f"CH2:ANALYSIS {self._analysis('ch2')}")
-        self.ch2_label = self._label("Voltage", 'ch2')
-        self.ch2_unit = "V"
+    async def _toggle_ac(self, channel: str, mode):
+        """Switch a mode that has 'analysis' between MEAN (DC) and RMS (AC)."""
+        mode['analysis'] = 'MEAN' if mode['analysis'] == 'RMS' else 'RMS'
+        async with self._reconfiguring(channel):
+            await self.mooshimeter.send_command(f"{channel.upper()}:ANALYSIS {mode['analysis']}")
+        setattr(self, f'{channel}_label', self._label(mode))
 
     async def _reconnect(self, status) -> bool:
         """One reconnect attempt; True if connected and configured again.
@@ -498,16 +491,15 @@ class MooshimeterTerminal:
             elif key == '1':
                 # CH1 AC/DC, in modes that can measure AC
                 mode = self.ch1_modes[self.current_ch1_mode]
-                if mode.get('ac'):
-                    self.ac['ch1'] = not self.ac['ch1']
-                    await self._apply_ch1_mode()
+                if 'analysis' in mode:
+                    await self._toggle_ac('ch1', mode)
                 else:
-                    self.notify(f"{mode['name']} has no AC: AC is for Current")
+                    ac_modes = ', '.join(m['name'] for m in self.ch1_modes if 'analysis' in m)
+                    self.notify(f"{mode['name']} has no AC: AC is for {ac_modes}")
 
             elif key == '2':
                 # CH2 AC/DC
-                self.ac['ch2'] = not self.ac['ch2']
-                await self._apply_ch2()
+                await self._toggle_ac('ch2', self.ch2_mode)
 
             elif key == 'L':
                 # Start logging
@@ -702,7 +694,10 @@ class MooshimeterTerminal:
         
         # CH2: Voltage
         await meter.send_command('CH2:MAPPING VOLTAGE')
-        await self._apply_ch2()
+        await meter.send_command(f'CH2:RANGE_I {self.current_voltage_range_idx}')
+        await meter.send_command(f"CH2:ANALYSIS {self.ch2_mode['analysis']}")
+        self.ch2_label = self._label(self.ch2_mode)
+        self.ch2_unit = self.ch2_mode['unit']
         
         # Sample rate and depth: 125 Hz and 32 samples at startup, and
         # whatever was selected with R/D when reconfiguring after a reconnect

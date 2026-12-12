@@ -98,6 +98,12 @@ NEGATIVE_OVERLOAD = -0.05
 # A reading counts as out of range above this multiple of the range limit
 OVER_RANGE_FACTOR = 1.32
 
+# Automatic sampling as (rate index, depth index): 4000 Hz / 256 while a
+# channel measures AC, as the official apps do (at 125 Hz the ADC's sinc
+# filter leaves 43 % of a 50 Hz signal), otherwise 125 Hz / 32
+AC_SAMPLING = (5, 3)
+DC_SAMPLING = (0, 0)
+
 
 def si_prefix(limit: float):
     """(prefix, factor) for showing a range with this full-scale value: 'k' for 10kΩ."""
@@ -141,6 +147,10 @@ class MooshimeterTerminal:
             (4, "2000"), (5, "4000"), (6, "8000")
         ]
         self.depth_options = [(0, "32"), (1, "64"), (2, "128"), (3, "256")]
+        # Rate and depth follow AC/DC (AC_SAMPLING, DC_SAMPLING) until R or D
+        # sets them by hand
+        self.rate_auto = True
+        self.depth_auto = True
         
         # Measurement modes for CH1. 'mapping' and 'shared' name config tree
         # nodes (CH1:MAPPING:<mapping>, SHARED:<shared>); their chooser indexes
@@ -165,9 +175,10 @@ class MooshimeterTerminal:
              'unsigned': True, 'beep': True},
         ]
         self.current_ch1_mode = 0
-        # Per channel ('ch1'/'ch2'): False while mode or range commands are in
-        # flight, see _reconfiguring
+        # Per channel ('ch1'/'ch2'): False while mode, range or sampling
+        # commands are in flight, see _reconfiguring
         self.accepting = {'ch1': True, 'ch2': True}
+        self._reconfig_depth = {'ch1': 0, 'ch2': 0}  # Nesting of _reconfiguring
         # CH2 always measures voltage; 'analysis' as in ch1_modes
         self.ch2_mode = {'name': 'Voltage', 'unit': 'V', 'analysis': 'MEAN'}
         
@@ -182,8 +193,6 @@ class MooshimeterTerminal:
         self.ch2_value = None
         self.ch2_rejected = 0
         
-        self.sample_rate = "Unknown"
-        self.sample_depth = "Unknown"
         self.rssi = -100  # Signal strength
         self.rssi_task = None  # Background RSSI read, see _refresh_rssi
         self.last_connect_error = ""  # Why the last scan_and_connect failed
@@ -341,20 +350,66 @@ class MooshimeterTerminal:
         return mode['ranges'][mode['range']] if 'range' in mode else None
     
     @contextlib.asynccontextmanager
-    async def _reconfiguring(self, channel: str):
-        """Wrap commands that change a channel's mode or range ('ch1'/'ch2').
+    async def _reconfiguring(self, *channels: str):
+        """Wrap commands that change channels' mode, range or sampling ('ch1'/'ch2').
 
         The meter restarts its sample window on each change, so only samples
         already in flight are from the old settings. Show '---' and drop the
-        channel's samples until all writes have been acknowledged; otherwise
+        channels' samples until all writes have been acknowledged; otherwise
         an old reading would be shown (and checked) against the new range.
+        Blocks nest: a channel accepts samples again when its outermost block
+        ends.
         """
-        self.accepting[channel] = False
-        setattr(self, f'{channel}_value', None)
+        for channel in channels:
+            self._reconfig_depth[channel] += 1
+            self.accepting[channel] = False
+            setattr(self, f'{channel}_value', None)
         try:
             yield
         finally:
-            self.accepting[channel] = True
+            for channel in channels:
+                self._reconfig_depth[channel] -= 1
+                if not self._reconfig_depth[channel]:
+                    self.accepting[channel] = True
+
+    @property
+    def sample_rate(self) -> str:
+        return f"{self.rate_options[self.current_rate_idx][1]} Hz"
+
+    @property
+    def sample_depth(self) -> str:
+        return self.depth_options[self.current_depth_idx][1]
+
+    def _any_ac(self) -> bool:
+        """Whether CH2 or the selected CH1 mode measures AC."""
+        return any(mode.get('analysis') == 'RMS'
+                   for mode in (self.ch2_mode, self.ch1_modes[self.current_ch1_mode]))
+
+    def _choose_auto_sampling(self):
+        """Set the automatic rate/depth for AC or DC; (rate changed, depth changed)."""
+        rate_idx, depth_idx = AC_SAMPLING if self._any_ac() else DC_SAMPLING
+        rate_changed = self.rate_auto and self.current_rate_idx != rate_idx
+        depth_changed = self.depth_auto and self.current_depth_idx != depth_idx
+        if rate_changed:
+            self.current_rate_idx = rate_idx
+        if depth_changed:
+            self.current_depth_idx = depth_idx
+        return rate_changed, depth_changed
+
+    async def _send_sampling(self, rate: bool = True, depth: bool = True):
+        """Send the selected rate and/or depth. One ADC samples both channels,
+        so both show '---' until the meter has acknowledged."""
+        if not (rate or depth):
+            return
+        async with self._reconfiguring('ch1', 'ch2'):
+            if rate:
+                await self.mooshimeter.send_command(f'SAMPLING:RATE {self.rate_options[self.current_rate_idx][0]}')
+            if depth:
+                await self.mooshimeter.send_command(f'SAMPLING:DEPTH {self.depth_options[self.current_depth_idx][0]}')
+
+    async def _sync_sampling(self):
+        """Move automatic rate/depth to match AC/DC, sending only what changed."""
+        await self._send_sampling(*self._choose_auto_sampling())
     
     async def _apply_ch1_mode(self):
         """Send the commands for the selected CH1 mode."""
@@ -371,6 +426,7 @@ class MooshimeterTerminal:
             if 'range' in mode:
                 await send(f'CH1:RANGE_I {mode["range"]}')
             await send(f"CH1:ANALYSIS {mode.get('analysis', 'MEAN')}")
+            await self._sync_sampling()
     
     # Labels and units follow the selected mode: as soon as a key changes it,
     # next to the '---' shown until the meter has acknowledged the change
@@ -400,6 +456,7 @@ class MooshimeterTerminal:
         mode['analysis'] = 'MEAN' if mode['analysis'] == 'RMS' else 'RMS'
         async with self._reconfiguring(channel):
             await self.mooshimeter.send_command(f"{channel.upper()}:ANALYSIS {mode['analysis']}")
+            await self._sync_sampling()
 
     async def _reconnect(self, status) -> bool:
         """One reconnect attempt; True if connected and configured again.
@@ -466,18 +523,16 @@ class MooshimeterTerminal:
             step = 1 if key.isupper() else -1
             
             if key in ('R', 'r'):
-                # Cycle sample rate
+                # Cycle sample rate; from now on it's manual
                 self.current_rate_idx = (self.current_rate_idx + step) % len(self.rate_options)
-                rate_val, rate_str = self.rate_options[self.current_rate_idx]
-                await self.mooshimeter.send_command(f'SAMPLING:RATE {rate_val}')
-                self.sample_rate = f"{rate_str} Hz"
+                self.rate_auto = False
+                await self._send_sampling(rate=True, depth=False)
             
             elif key in ('D', 'd'):
-                # Cycle sample depth
+                # Cycle sample depth; from now on it's manual
                 self.current_depth_idx = (self.current_depth_idx + step) % len(self.depth_options)
-                depth_val, depth_str = self.depth_options[self.current_depth_idx]
-                await self.mooshimeter.send_command(f'SAMPLING:DEPTH {depth_val}')
-                self.sample_depth = depth_str
+                self.depth_auto = False
+                await self._send_sampling(rate=False, depth=True)
             
             elif key in ('M', 'm'):
                 # Cycle CH1 mode
@@ -707,15 +762,11 @@ class MooshimeterTerminal:
         await meter.send_command(f'CH2:RANGE_I {self.current_voltage_range_idx}')
         await meter.send_command(f"CH2:ANALYSIS {self.ch2_mode['analysis']}")
         
-        # Sample rate and depth: 125 Hz and 32 samples at startup, and
-        # whatever was selected with R/D when reconfiguring after a reconnect
-        rate_val, rate_str = self.rate_options[self.current_rate_idx]
-        await meter.send_command(f'SAMPLING:RATE {rate_val}')
-        self.sample_rate = f"{rate_str} Hz"
-        
-        depth_val, depth_str = self.depth_options[self.current_depth_idx]
-        await meter.send_command(f'SAMPLING:DEPTH {depth_val}')
-        self.sample_depth = depth_str
+        # Sample rate and depth: automatic for AC/DC, or whatever was
+        # selected with R/D. Always sent: after a reconnect the meter's
+        # settings are unknown
+        self._choose_auto_sampling()
+        await self._send_sampling()
         
         # CH1: the selected mode (Current at startup, kept across reconnects)
         await self._apply_ch1_mode()
@@ -786,6 +837,10 @@ class MooshimeterTerminal:
         peripheral = self.mooshimeter.peripheral if self.mooshimeter else None
         rssi_note = "" if peripheral is None or peripheral.can_read_rssi else f" {Colors.DIM}(at connect){Colors.RESET}"
         
+        # Rate and depth, marked while automatic
+        rate = self.sample_rate + (' auto' if self.rate_auto else '')
+        depth = self.sample_depth + (' auto' if self.depth_auto else '')
+
         # Range labels, e.g. " [10kΩ]"
         ch1_range_str = f" [{ch1_rng[0]}]" if ch1_rng else ""
         ch2_range_str = f" [{ch2_rng[0]}]" if ch2_rng else ""
@@ -808,7 +863,7 @@ class MooshimeterTerminal:
 │  {Colors.DIM}CH2{Colors.RESET} {Colors.YELLOW}{self.ch2_label:10s}{Colors.RESET}:  {ch2_str} {Colors.YELLOW}{ch2_unit:4s}{Colors.RESET}{ch2_range_str:12s}              │
 └────────────────────────────────────────────────────────────┘
   RSSI: {Colors.CYAN}{self.rssi:4d} dBm{Colors.RESET}{rssi_note}  Samples: {Colors.MAGENTA}{self.sample_count:6d}{Colors.RESET}
-  Rate: {self.sample_rate:8s}  Depth: {self.sample_depth:4s}
+  Rate: {rate:12s}  Depth: {depth:8s}
 
   {Colors.BOLD}Controls:{Colors.RESET} {Colors.GREEN}M/m{Colors.RESET}:CH1 Mode  {Colors.GREEN}S/s{Colors.RESET}:CH1 Range  {Colors.GREEN}V/v{Colors.RESET}:CH2 Range  {Colors.GREEN}1/2{Colors.RESET}:CH1/CH2 AC/DC
   {Colors.GREEN}R/r{Colors.RESET}:Rate  {Colors.GREEN}D/d{Colors.RESET}:Depth  {Colors.GREEN}L/l{Colors.RESET}:Log  {Colors.GREEN}Q{Colors.RESET}:Quit

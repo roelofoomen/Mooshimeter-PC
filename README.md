@@ -62,8 +62,8 @@ Once connected, use these keyboard shortcuts:
 | **V** / **v** | Switch voltage range (60V ⇄ 600V) |
 | **1** | CH1 AC ⇄ DC (Current mode only; AC shows as "Current AC") |
 | **2** | CH2 AC ⇄ DC (AC shows as "Voltage AC") |
-| **R** / **r** | Increase/Decrease sample rate |
-| **D** / **d** | Increase/Decrease sample depth |
+| **R** / **r** | Increase/Decrease sample rate (makes the rate manual until restart) |
+| **D** / **d** | Increase/Decrease sample depth (makes the depth manual until restart) |
 | **L** | Start data logging to CSV |
 | **l** | Stop data logging |
 | **Q** / **q** | Quit application |
@@ -122,13 +122,10 @@ Sample,Timestamp,Rate_Hz,Depth_samples,CH1_Mode,CH1_Value,CH1_Unit,CH2_Mode,CH2_
 
 **Important Notes:**
 - Rate and depth are logged **per sample** so changes during logging are captured accurately
-- Each logged value is an **average** of multiple raw samples (determined by Depth_samples)
-- Time per measurement = `Depth_samples / Rate_Hz` seconds
-- Effective measurement rate = `Rate_Hz / Depth_samples` Hz
-
-**Example timing calculation:**
-- If Rate_Hz=1000 and Depth_samples=32: Each measurement represents 32ms of averaged data
-- Measurements arrive approximately every 32ms (31.25 times per second)
+- Each logged value is the **average** (DC) or **RMS** (AC) of one buffer of `Depth_samples` raw samples
+- One buffer covers `Depth_samples / Rate_Hz` seconds: at Rate_Hz=1000 and Depth_samples=32, 32 ms
+- Values arrive less often than that: after each buffer the meter spends time processing it before it samples the next. Measured 0.36 s apart at 125 Hz / 32
+- In AC the log gets about as many rows per second as in DC: at 4000 Hz / 256 the meter spends most of each interval processing the buffer, not filling it
 
 Press **l** (lowercase) to stop logging. A red **● RECORDING** indicator appears in the title bar while logging is active.
 
@@ -145,7 +142,7 @@ Press **l** (lowercase) to stop logging. A red **● RECORDING** indicator appea
 │  CH2 Voltage   :      3.30 V   [60V]                       │
 └────────────────────────────────────────────────────────────┘
   RSSI: -65 dBm  Samples:    142
-  Rate: 125 Hz   Depth: 32
+  Rate: 125 Hz auto   Depth: 32 auto
 
   Controls: M/m:CH1 Mode  S/s:CH1 Range  V/v:CH2 Range  1/2:CH1/CH2 AC/DC
   R/r:Rate  D/d:Depth  L/l:Log  Q:Quit
@@ -155,6 +152,8 @@ Press **l** (lowercase) to stop logging. A red **● RECORDING** indicator appea
 - **Samples**: Total samples received since connection
 - **Rate**: Current sample rate (Hz)
 - **Depth**: Sample buffer depth
+- **auto**: rate and depth follow AC/DC: 125 Hz / 32 in DC, 4000 Hz / 256 while a channel is AC (at 125 Hz the meter's filter leaves less than half of a 50 Hz signal). **R** or **D** makes the pressed one manual until restart
+- After a rate or depth change both channels show `---` until the meter acknowledges it; readings resume with the next buffer
 
 ## Project Structure
 

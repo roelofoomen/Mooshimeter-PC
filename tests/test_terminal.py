@@ -1,0 +1,155 @@
+"""Offline tests for the terminal client (main.py), against a fake meter.
+
+The config tree is the one captured from a real meter (fixtures/tree.bin);
+commands are recorded instead of sent over BLE.
+Run with: python -m unittest discover -s tests -t .
+"""
+import asyncio
+import io
+import unittest
+from unittest import mock
+
+import main
+from src.mooshimeter import Mooshimeter
+from tests.test_mooshimeter import FIXTURE, FakePeripheral
+
+
+class TerminalHarness:
+    """A MooshimeterTerminal wired to a fake meter, configured as after a connect."""
+
+    async def setup(self):
+        # No keyboard: the real setup would put the test's terminal in cbreak mode
+        with mock.patch.object(main.MooshimeterTerminal, '_setup_keyboard',
+                               lambda t: setattr(t, 'keyboard_method', None)):
+            self.t = main.MooshimeterTerminal()
+        peripheral = FakePeripheral()
+        peripheral.can_read_rssi = True
+        meter = Mooshimeter(peripheral)
+        with open(FIXTURE, 'rb') as f:
+            meter.tree.get_node_at_longname('ADMIN:TREE').notification_handler(meter, list(f.read()))
+        self.meter = meter
+        self.t.mooshimeter = meter
+
+        self.sent = []
+        self.accepting_at_sampling = []  # (ch1, ch2) accepting flags at each SAMPLING: command
+        original_send = meter.send_command
+
+        async def send(cmd):
+            self.sent.append(cmd)
+            if cmd.startswith('SAMPLING:'):
+                self.accepting_at_sampling.append((self.t.accepting['ch1'], self.t.accepting['ch2']))
+            await original_send(cmd)
+        meter.send_command = send
+
+        self.callbacks = {}
+        meter.attach_callback = lambda name, callback=None: self.callbacks.__setitem__(name, callback)
+
+        with mock.patch('asyncio.sleep', new=mock.AsyncMock()):
+            await self.t.configure_meter()
+
+    async def press(self, key):
+        """Handle one key press, with sent holding only its commands."""
+        self.sent.clear()
+        self.t.check_keyboard = lambda: key
+        try:
+            await self.t.process_keyboard_input()
+        finally:
+            del self.t.check_keyboard
+
+    def screen(self) -> str:
+        """The live display as plain text."""
+        self.t.terminal = io.StringIO()
+        self.t.display_readings()
+        return main.ESCAPE_SEQUENCE.sub('', self.t.terminal.getvalue())
+
+
+class TerminalTestCase(unittest.TestCase):
+    def setUp(self):
+        self.loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self.loop)
+        self.h = TerminalHarness()
+        self.run_async(self.h.setup())
+        self.t = self.h.t
+
+    def tearDown(self):
+        self.loop.close()
+        asyncio.set_event_loop(None)
+
+    def run_async(self, coro):
+        return self.loop.run_until_complete(coro)
+
+    def press(self, *keys):
+        """Press keys in order; h.sent then holds the last one's commands."""
+        for key in keys:
+            self.run_async(self.h.press(key))
+        return self.h.sent
+
+    def line(self, channel: str) -> str:
+        """The screen line of 'CH1' or 'CH2'."""
+        return next(l for l in self.h.screen().splitlines() if f'{channel} ' in l and '│' in l)
+
+
+class AutoSamplingTests(TerminalTestCase):
+    def test_startup_is_dc_defaults(self):
+        self.assertEqual(self.h.sent.count('SAMPLING:RATE 0'), 1)
+        self.assertEqual(self.h.sent.count('SAMPLING:DEPTH 0'), 1)
+
+    def test_ac_switches_to_4000_256(self):
+        self.assertEqual(self.press('2'), ['CH2:ANALYSIS RMS', 'SAMPLING:RATE 5', 'SAMPLING:DEPTH 3'])
+
+    def test_last_ac_off_returns_to_dc_defaults(self):
+        self.assertEqual(self.press('2', '2'), ['CH2:ANALYSIS MEAN', 'SAMPLING:RATE 0', 'SAMPLING:DEPTH 0'])
+
+    def test_second_channel_ac_sends_no_sampling(self):
+        self.assertEqual(self.press('2', '1'), ['CH1:ANALYSIS RMS'])
+
+    def test_mode_switch_leaves_ac(self):
+        sent = self.press('1', 'M')  # Current AC, then Resistance
+        self.assertEqual(sent[-2:], ['SAMPLING:RATE 0', 'SAMPLING:DEPTH 0'])
+
+    def test_mode_switch_keeps_ac_while_ch2_is_ac(self):
+        sent = self.press('2', '1', 'M')
+        self.assertFalse([c for c in sent if c.startswith('SAMPLING:')])
+
+    def test_manual_rate_stays(self):
+        self.press('R')
+        self.assertFalse(self.t.rate_auto)
+        self.assertEqual(self.press('2'), ['CH2:ANALYSIS RMS', 'SAMPLING:DEPTH 3'])
+        self.assertEqual(self.t.current_rate_idx, 1)
+
+    def test_reconnect_keeps_ac_sampling(self):
+        self.press('2')
+        self.h.sent.clear()
+        with mock.patch('asyncio.sleep', new=mock.AsyncMock()):
+            self.run_async(self.t.configure_meter())
+        self.assertIn('SAMPLING:RATE 5', self.h.sent)
+        self.assertIn('SAMPLING:DEPTH 3', self.h.sent)
+
+    def test_samples_blocked_during_sampling_change(self):
+        for key in ('2', 'R'):
+            self.h.accepting_at_sampling.clear()
+            self.press(key)
+            self.assertTrue(self.h.accepting_at_sampling, key)
+            self.assertEqual(set(self.h.accepting_at_sampling), {(False, False)}, key)
+            self.assertEqual(self.t.accepting, {'ch1': True, 'ch2': True}, key)
+
+    def test_reconfiguring_nests(self):
+        async def nested():
+            async with self.t._reconfiguring('ch1'):
+                async with self.t._reconfiguring('ch1', 'ch2'):
+                    pass
+                self.assertFalse(self.t.accepting['ch1'])
+                self.assertTrue(self.t.accepting['ch2'])
+        self.run_async(nested())
+        self.assertEqual(self.t.accepting, {'ch1': True, 'ch2': True})
+
+    def test_screen_marks_auto(self):
+        self.assertIn('Rate: 125 Hz auto', self.h.screen())
+        self.press('R')
+        screen = self.h.screen()
+        self.assertIn('Rate: 250 Hz', screen)
+        self.assertNotIn('Rate: 250 Hz auto', screen)
+
+
+if __name__ == '__main__':
+    unittest.main()

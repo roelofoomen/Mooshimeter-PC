@@ -104,6 +104,10 @@ OVER_RANGE_FACTOR = 1.32
 AC_SAMPLING = (5, 3)
 DC_SAMPLING = (0, 0)
 
+# CSV log columns; the flags are each channel's _reading_state
+CSV_HEADER = ("Sample,Timestamp,Rate_Hz,Depth_samples,CH1_Mode,CH1_Value,CH1_Unit,"
+              "CH2_Mode,CH2_Value,CH2_Unit,CH1_Flag,CH2_Flag\n")
+
 
 def si_prefix(limit: float):
     """(prefix, factor) for showing a range with this full-scale value: 'k' for 10kΩ."""
@@ -179,8 +183,15 @@ class MooshimeterTerminal:
         # commands are in flight, see _reconfiguring
         self.accepting = {'ch1': True, 'ch2': True}
         self._reconfig_depth = {'ch1': 0, 'ch2': 0}  # Nesting of _reconfiguring
-        # CH2 always measures voltage; 'analysis' as in ch1_modes
-        self.ch2_mode = {'name': 'Voltage', 'unit': 'V', 'analysis': 'MEAN'}
+        # CH2 always measures voltage; 'analysis' as in ch1_modes.
+        # 'linear_limits' maps a range's full scale to the (negative, positive)
+        # input in volts where the ADC leaves its linear range: ADS1292
+        # equation 5 with COMMON at 1.21 V, AVDD 3.0 V and gain 1 gives -1.01 V
+        # to +1.59 V at the ADC, times the divider (63.5, 910.09). Readings
+        # beyond them aren't guaranteed. CH1 needs none: Current's limit
+        # (about -29 A) lies beyond the 1.32 x rule.
+        self.ch2_mode = {'name': 'Voltage', 'unit': 'V', 'analysis': 'MEAN',
+                         'linear_limits': {60.0: (-64.1, 101.0), 600.0: (-919.2, 1447.0)}}
         
         # CH2 voltage ranges as (label, limit), read from the tree in configure_meter
         self.ch2_ranges = []
@@ -576,8 +587,7 @@ class MooshimeterTerminal:
                         self.log_file = open(self.log_filename, 'w', encoding='utf-8', newline='')
                         # Write CSV column headers with rate/depth as columns
                         # Mode and unit go in every row: M/m can switch CH1 while logging
-                        self.log_file.write("Sample,Timestamp,Rate_Hz,Depth_samples,"
-                                            "CH1_Mode,CH1_Value,CH1_Unit,CH2_Mode,CH2_Value,CH2_Unit\n")
+                        self.log_file.write(CSV_HEADER)
                         self.log_file.flush()
                         self.log_sample_number = 0
                         self.logging_enabled = True
@@ -718,7 +728,8 @@ class MooshimeterTerminal:
                     depth_val, depth_str = self.depth_options[self.current_depth_idx]
                     self.log_file.write(f"{self.log_sample_number},{timestamp},{rate_str},{depth_str},"
                                         f"{self.ch1_label},{self.ch1_value},{self.ch1_unit},"
-                                        f"{self.ch2_label},{self.ch2_value},{self.ch2_unit}\n")
+                                        f"{self.ch2_label},{self.ch2_value},{self.ch2_unit},"
+                                        f"{self._reading_state('ch1')},{self._reading_state('ch2')}\n")
                     self.log_file.flush()
                 except Exception as e:
                     if self.verbose_mode:
@@ -779,28 +790,63 @@ class MooshimeterTerminal:
         await asyncio.sleep(0.5)
     
     @staticmethod
-    def _overloaded(value, limit, over_factor=OVER_RANGE_FACTOR, unsigned=False):
-        """Whether value is past the range: above over_factor x the limit, or
+    def _overloaded(value, limit, over_factor=OVER_RANGE_FACTOR, unsigned=False, bounds=None):
+        """Whether value is past the range: above over_factor x the limit,
         (for resistance-like unsigned modes) below -5 % of it, which means an
-        external voltage drives the probes rather than a real reading."""
+        external voltage drives the probes rather than a real reading, or
+        outside bounds (the ADC's linear range, see _linear_bounds)."""
         if value is None or limit is None:
             return False
-        return abs(value) > over_factor * limit or (unsigned and value < NEGATIVE_OVERLOAD * limit)
-    
-    @classmethod
-    def _format_reading(cls, value, limit, unit, color, over_factor=OVER_RANGE_FACTOR, unsigned=False):
+        return (abs(value) > over_factor * limit or (unsigned and value < NEGATIVE_OVERLOAD * limit)
+                or (bounds is not None and not bounds[0] < value < bounds[1]))
+
+    @staticmethod
+    def _linear_bounds(mode, limit):
+        """(low, high) readings within the ADC's linear range on this range,
+        or None if the mode has no limits for it. In AC (RMS) a sine without
+        DC offset is assumed: its peaks reach sqrt(2) x the reading."""
+        limits = mode.get('linear_limits', {}).get(limit)
+        if limits is None:
+            return None
+        neg, pos = limits
+        if mode.get('analysis') == 'RMS':
+            peak = min(-neg, pos) / math.sqrt(2)
+            return -peak, peak
+        return neg, pos
+
+    def _channel_view(self, channel: str):
+        """(mode, range full scale or None) of 'ch1' or 'ch2'."""
+        if channel == 'ch1':
+            rng = self._ch1_range()
+            return self.ch1_modes[self.current_ch1_mode], rng[1] if rng else None
+        rng = self.ch2_ranges[self.current_voltage_range_idx] if self.ch2_ranges else None
+        return self.ch2_mode, rng[1] if rng else None
+
+    def _reading_state(self, channel: str) -> str:
+        """'' for no value or a normal reading, 'OVLD' past the range, or
+        '-OVLD' for a negative overload where the sign means something.
+        Decides the display and the CSV flags."""
+        mode, limit = self._channel_view(channel)
+        value = getattr(self, f'{channel}_value')
+        unsigned = mode.get('unsigned', False)
+        if not self._overloaded(value, limit, mode.get('over_factor', OVER_RANGE_FACTOR), unsigned,
+                                bounds=self._linear_bounds(mode, limit)):
+            return ''
+        return '-OVLD' if value < 0 and not unsigned else 'OVLD'
+
+    @staticmethod
+    def _format_reading(value, limit, unit, color, state=''):
         """Fixed-width reading and its unit, e.g. ('    1.2642', 'MΩ').
 
         The value is scaled to the range's prefix so it always fits the
-        column; '---' if there's no value; OVLD past the range (-OVLD for a
-        negative overload where the sign means something).
+        column; '---' if there's no value; the state (see _reading_state)
+        instead of the value when there is one.
         """
         prefix, factor = si_prefix(limit) if limit is not None else ('', 1.0)
         if value is None:
             return f"   {Colors.BOLD}---{Colors.RESET}    ", prefix + unit
-        if cls._overloaded(value, limit, over_factor, unsigned):
-            text = '-OVLD' if value < 0 and not unsigned else 'OVLD'
-            return f"{Colors.BOLD}{Colors.RED}{text:^10s}{Colors.RESET}", prefix + unit
+        if state:
+            return f"{Colors.BOLD}{Colors.RED}{state:^10s}{Colors.RESET}", prefix + unit
         return f"{Colors.BOLD}{color}{value / factor:>10.4f}{Colors.RESET}", prefix + unit
     
     def _overload_hint(self):
@@ -810,11 +856,13 @@ class MooshimeterTerminal:
         mode = self.ch1_modes[self.current_ch1_mode]
         rng = self._ch1_range()
         if (rng and mode['range'] < len(mode.get('ranges', [])) - 1
-                and self._overloaded(self.ch1_value, rng[1], mode.get('over_factor', OVER_RANGE_FACTOR))):
+                and self._overloaded(self.ch1_value, rng[1], mode.get('over_factor', OVER_RANGE_FACTOR),
+                                     bounds=self._linear_bounds(mode, rng[1]))):
             return "CH1 overload: press S for a higher range"
         idx = self.current_voltage_range_idx
         if (self.ch2_ranges and idx < len(self.ch2_ranges) - 1
-                and self._overloaded(self.ch2_value, self.ch2_ranges[idx][1])):
+                and self._overloaded(self.ch2_value, self.ch2_ranges[idx][1],
+                                     bounds=self._linear_bounds(self.ch2_mode, self.ch2_ranges[idx][1]))):
             return "CH2 overload: press V for a higher range"
         return None
     
@@ -823,15 +871,14 @@ class MooshimeterTerminal:
         if self.status_message and time.time() > self.status_expires:
             self.status_message = ""
             self.status_tag = None
-        ch1_mode = self.ch1_modes[self.current_ch1_mode]
         ch1_rng = self._ch1_range()
         ch1_str, ch1_unit = self._format_reading(
             self.ch1_value, ch1_rng[1] if ch1_rng else None, self.ch1_unit, Colors.CYAN,
-            over_factor=ch1_mode.get('over_factor', OVER_RANGE_FACTOR),
-            unsigned=ch1_mode.get('unsigned', False))
+            self._reading_state('ch1'))
         ch2_rng = self.ch2_ranges[self.current_voltage_range_idx] if self.ch2_ranges else None
         ch2_str, ch2_unit = self._format_reading(
-            self.ch2_value, ch2_rng[1] if ch2_rng else None, self.ch2_unit, Colors.GREEN)
+            self.ch2_value, ch2_rng[1] if ch2_rng else None, self.ch2_unit, Colors.GREEN,
+            self._reading_state('ch2'))
         
         # Without live RSSI reads (bleak only has them on macOS) the value is from the scan
         peripheral = self.mooshimeter.peripheral if self.mooshimeter else None

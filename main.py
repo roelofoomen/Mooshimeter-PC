@@ -178,13 +178,9 @@ class MooshimeterTerminal:
         # Measurement values
         self.ch1_value = None
         self.ch1_rejected = 0  # Implausible values in a row, see REJECTS_BEFORE_BLANK
-        self.ch1_label = "CH1"
-        self.ch1_unit = ""
         
         self.ch2_value = None
         self.ch2_rejected = 0
-        self.ch2_label = "CH2"
-        self.ch2_unit = ""
         
         self.sample_rate = "Unknown"
         self.sample_depth = "Unknown"
@@ -361,7 +357,7 @@ class MooshimeterTerminal:
             self.accepting[channel] = True
     
     async def _apply_ch1_mode(self):
-        """Send the commands for the selected CH1 mode and update its labels."""
+        """Send the commands for the selected CH1 mode."""
         mode = self.ch1_modes[self.current_ch1_mode]
         send = self.mooshimeter.send_command
         
@@ -375,21 +371,35 @@ class MooshimeterTerminal:
             if 'range' in mode:
                 await send(f'CH1:RANGE_I {mode["range"]}')
             await send(f"CH1:ANALYSIS {mode.get('analysis', 'MEAN')}")
-
-        self.ch1_label = self._label(mode)
-        self.ch1_unit = mode['unit']
     
+    # Labels and units follow the selected mode: as soon as a key changes it,
+    # next to the '---' shown until the meter has acknowledged the change
     @staticmethod
     def _label(mode) -> str:
         """Mode label, e.g. 'Voltage AC' while the mode measures RMS."""
         return f"{mode['name']} AC" if mode.get('analysis') == 'RMS' else mode['name']
+
+    @property
+    def ch1_label(self) -> str:
+        return self._label(self.ch1_modes[self.current_ch1_mode])
+
+    @property
+    def ch1_unit(self) -> str:
+        return self.ch1_modes[self.current_ch1_mode]['unit']
+
+    @property
+    def ch2_label(self) -> str:
+        return self._label(self.ch2_mode)
+
+    @property
+    def ch2_unit(self) -> str:
+        return self.ch2_mode['unit']
 
     async def _toggle_ac(self, channel: str, mode):
         """Switch a mode that has 'analysis' between MEAN (DC) and RMS (AC)."""
         mode['analysis'] = 'MEAN' if mode['analysis'] == 'RMS' else 'RMS'
         async with self._reconfiguring(channel):
             await self.mooshimeter.send_command(f"{channel.upper()}:ANALYSIS {mode['analysis']}")
-        setattr(self, f'{channel}_label', self._label(mode))
 
     async def _reconnect(self, status) -> bool:
         """One reconnect attempt; True if connected and configured again.
@@ -696,8 +706,6 @@ class MooshimeterTerminal:
         await meter.send_command('CH2:MAPPING VOLTAGE')
         await meter.send_command(f'CH2:RANGE_I {self.current_voltage_range_idx}')
         await meter.send_command(f"CH2:ANALYSIS {self.ch2_mode['analysis']}")
-        self.ch2_label = self._label(self.ch2_mode)
-        self.ch2_unit = self.ch2_mode['unit']
         
         # Sample rate and depth: 125 Hz and 32 samples at startup, and
         # whatever was selected with R/D when reconfiguring after a reconnect

@@ -206,13 +206,27 @@ class LinearRangeTests(TerminalTestCase):
         self.assertIsNone(self.t._overload_hint())
 
     def test_csv_flags(self):
-        self.assertTrue(main.CSV_HEADER.endswith(',CH1_Flag,CH2_Flag\n'))
+        self.assertIn(',CH1_Flag,CH2_Flag,', main.CSV_HEADER)
         self.t.logging_enabled = True
         self.t.log_file = io.StringIO()
         self.press('2')
         self.h.callbacks['CH2:VALUE'](self.h.meter, 46.0)
         self.h.callbacks['CH1:VALUE'](self.h.meter, 0.5)
-        self.assertTrue(self.t.log_file.getvalue().endswith(',,OVLD\n'), self.t.log_file.getvalue())
+        self.assertTrue(self.t.log_file.getvalue().endswith(',,OVLD,10A,60V\n'), self.t.log_file.getvalue())
+
+    def test_csv_ranges(self):
+        # Without them, the noise floors were the only way to tell 60 V from 600 V
+        self.assertTrue(main.CSV_HEADER.endswith(',CH1_Flag,CH2_Flag,CH1_Range,CH2_Range\n'))
+        self.t.logging_enabled = True
+        self.t.log_file = io.StringIO()
+        self.press('V')  # 600 V
+        self.press('M', 'M')  # Diode: a single range
+        self.h.callbacks['CH2:VALUE'](self.h.meter, 1.0)
+        self.h.callbacks['CH1:VALUE'](self.h.meter, 0.5)
+        self.press('m')  # Resistance, 10 kOhm
+        self.h.callbacks['CH1:VALUE'](self.h.meter, 1000.0)
+        rows = self.t.log_file.getvalue().splitlines()
+        self.assertEqual([r.split(',')[-2:] for r in rows], [['1.2V', '600V'], ['10kΩ', '600V']])
 
 
 class FailedWriteTests(TerminalTestCase):

@@ -107,11 +107,11 @@ mooshimeter_log_20260202_143022.csv
 
 CSV format:
 ```csv
-Sample,Timestamp,Rate_Hz,Depth_samples,CH1_Mode,CH1_Value,CH1_Unit,CH2_Mode,CH2_Value,CH2_Unit,CH1_Flag,CH2_Flag
-1,2026-02-02 14:30:22.123,125,32,Current,0.0024,A,Voltage,3.3012,V,,
-2,2026-02-02 14:30:22.483,125,32,Current,0.0025,A,Voltage,3.2998,V,,
-3,2026-02-02 14:30:22.843,125,32,Current,0.0026,A,Voltage,-66.2041,V,,-OVLD
-4,2026-02-02 14:30:23.203,125,32,Resistance,1012.5,Ω,Voltage,3.3001,V,,
+Sample,Timestamp,Rate_Hz,Depth_samples,CH1_Mode,CH1_Value,CH1_Unit,CH2_Mode,CH2_Value,CH2_Unit,CH1_Flag,CH2_Flag,CH1_Range,CH2_Range
+1,2026-02-02 14:30:22.123,125,32,Current,0.0024,A,Voltage,3.3012,V,,,10A,60V
+2,2026-02-02 14:30:22.483,125,32,Current,0.0025,A,Voltage,3.2998,V,,,10A,60V
+3,2026-02-02 14:30:22.843,125,32,Current,0.0026,A,Voltage,-66.2041,V,,-OVLD,10A,60V
+4,2026-02-02 14:30:23.203,125,32,Resistance,1012.5,Ω,Voltage,3.3001,V,,,10kΩ,60V
 ...
 ```
 
@@ -125,6 +125,8 @@ Sample,Timestamp,Rate_Hz,Depth_samples,CH1_Mode,CH1_Value,CH1_Unit,CH2_Mode,CH2_
 - **CH1_Unit/CH2_Unit**: Unit of each value
 - **CH1_Flag/CH2_Flag**: Empty for a normal reading, `OVLD` or `-OVLD` where the display shows them. The value column
   keeps the meter's raw value either way
+- **CH1_Range/CH2_Range**: Selected range of each channel for this row, e.g. `600V` or `10kΩ`; empty for a
+  mode without ranges
 
 **Important Notes:**
 - Rate and depth are logged **per sample** so changes during logging are captured accurately

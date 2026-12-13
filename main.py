@@ -111,9 +111,10 @@ DC_SAMPLING = (0, 0)
 # at 125 Hz reads far too low (the sinc filter passes ~43 % at 50 Hz)
 SAMPLING_RETRY = 2.0
 
-# CSV log columns; the flags are each channel's _reading_state
+# CSV log columns; the flags are each channel's _reading_state, the ranges
+# its selected range label (empty for a mode without ranges)
 CSV_HEADER = ("Sample,Timestamp,Rate_Hz,Depth_samples,CH1_Mode,CH1_Value,CH1_Unit,"
-              "CH2_Mode,CH2_Value,CH2_Unit,CH1_Flag,CH2_Flag\n")
+              "CH2_Mode,CH2_Value,CH2_Unit,CH1_Flag,CH2_Flag,CH1_Range,CH2_Range\n")
 
 
 def si_prefix(limit: float):
@@ -375,6 +376,11 @@ class MooshimeterTerminal:
             mode = self._mode('ch1')
             return mode['ranges'][mode['range']] if 'range' in mode else None
         return self.ch2_ranges[self.current_voltage_range_idx] if self.ch2_ranges else None
+
+    def _range_label(self, channel: str) -> str:
+        """The selected range's label, e.g. '600V'; '' for a mode without ranges."""
+        selected = self._range(channel)
+        return selected[0] if selected else ''
 
     def _has_higher_range(self, channel: str) -> bool:
         if channel == 'ch1':
@@ -805,7 +811,8 @@ class MooshimeterTerminal:
                     self.log_file.write(f"{self.log_sample_number},{timestamp},{rate_str},{depth_str},"
                                         f"{self.ch1_label},{self.ch1_value},{self.ch1_unit},"
                                         f"{self.ch2_label},{self.ch2_value},{self.ch2_unit},"
-                                        f"{self._reading_state('ch1')},{self._reading_state('ch2')}\n")
+                                        f"{self._reading_state('ch1')},{self._reading_state('ch2')},"
+                                        f"{self._range_label('ch1')},{self._range_label('ch2')}\n")
                     self.log_file.flush()
                 except Exception as e:
                     if self.verbose_mode:

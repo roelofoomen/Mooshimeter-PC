@@ -72,6 +72,39 @@ class HangingTests(unittest.TestCase):
         self.assertEqual(p.client.disconnect.await_count, 3)
 
 
+class ReconnectSameMeterTests(unittest.TestCase):
+    def test_reconnect_ignores_a_stronger_other_meter(self):
+        with mock.patch.object(main.MooshimeterTerminal, '_setup_keyboard',
+                               lambda t: setattr(t, 'keyboard_method', None)):
+            t = main.MooshimeterTerminal()
+        ours = types.SimpleNamespace(address='AA', name='Mooshimeter V.1', rssi=-80)
+        other = types.SimpleNamespace(address='BB', name='Mooshimeter V.1', rssi=-40)
+        connected = []
+
+        class FakeMeter:
+            def __init__(self, peripheral):
+                self.peripheral = peripheral
+                connected.append(peripheral.address)
+            async def connect(self, timeout): pass
+            async def load_tree(self): pass
+            async def unlock(self): pass
+            async def disconnect(self): pass
+
+        async def run():
+            with mock.patch.object(main.BLEAdapter, 'scan', mock.AsyncMock(return_value=[ours])), \
+                    mock.patch.object(main, 'Mooshimeter', FakeMeter), \
+                    mock.patch('asyncio.sleep', mock.AsyncMock()), \
+                    mock.patch.object(t, 'configure_meter', mock.AsyncMock()):
+                self.assertTrue(await t.scan_and_connect())   # First connect: the only meter
+                main.BLEAdapter.scan.return_value = [ours, other]
+                self.assertTrue(await t._reconnect_attempt())  # Ours again, not the stronger one
+                main.BLEAdapter.scan.return_value = [other]
+                self.assertFalse(await t._reconnect_attempt())  # Only the other one: keep looking
+        asyncio.run(run())
+        self.assertEqual(connected, ['AA', 'AA'])
+        self.assertIn('AA', t.last_connect_error)
+
+
 class ReconnectCancelTests(unittest.TestCase):
     def test_interrupted_reconnect_stops_its_attempt(self):
         # Ctrl-C cancels the main task while a reconnect attempt runs. The

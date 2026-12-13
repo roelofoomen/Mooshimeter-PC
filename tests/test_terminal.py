@@ -5,6 +5,7 @@ commands are recorded instead of sent over BLE.
 Run with: python -m unittest discover -s tests -t .
 """
 import asyncio
+import ctypes  # Imported before tests fake os.name = "nt"; its import checks it
 import io
 import unittest
 from unittest import mock
@@ -277,6 +278,43 @@ class FailedWriteTests(TerminalTestCase):
         self.press('M')  # Resistance, 10 kOhm (range index 1)
         self.press_failing('S', 'CH1:RANGE_I 2')
         self.assertEqual(self.t.ch1_modes[1]['range'], 1)
+
+    def test_mode_switch_failing_halfway_restores_the_old_mode(self):
+        # Current -> Resistance: SHARED and MAPPING went through, RANGE_I
+        # failed. The meter must go back to Current, which the client shows.
+        self.press_failing('M', 'CH1:RANGE_I 1')
+        self.assertEqual(self.t.current_ch1_mode, 0)
+        self.assertEqual(self.h.sent[-3:], ['CH1:MAPPING CURRENT', 'CH1:RANGE_I 0', 'CH1:ANALYSIS MEAN'])
+
+
+class BeepTests(TerminalTestCase):
+    def test_diode_beeps_only_for_a_short(self):
+        self.press('M', 'M')  # Diode
+        self.assertEqual(self.t.ch1_label, 'Diode')
+        beeps = []
+        self.t.beep = lambda: beeps.append(self.t.ch1_value)
+        for value in (0.05, -0.01, -0.5, 0.6):
+            self.h.callbacks['CH1:VALUE'](self.h.meter, value)
+        # -0.5 V is an external voltage (OVLD), 0.6 V a diode drop
+        self.assertEqual(beeps, [0.05, -0.01])
+
+
+class WindowsConsoleTests(unittest.TestCase):
+    def test_escape_codes_switched_on(self):
+        kernel32 = mock.Mock()
+        kernel32.GetStdHandle.return_value = 7
+        kernel32.GetConsoleMode.return_value = 1
+        with mock.patch.object(main.os, 'name', 'nt'), \
+                mock.patch('ctypes.windll', mock.Mock(kernel32=kernel32), create=True):
+            main.enable_windows_escape_codes()
+        kernel32.GetStdHandle.assert_called_once_with(-11)
+        handle, mode = kernel32.SetConsoleMode.call_args.args
+        self.assertEqual((handle, mode & 0x0004), (7, 0x0004))
+
+    def test_nothing_happens_elsewhere(self):
+        with mock.patch('ctypes.windll', create=True) as windll:
+            main.enable_windows_escape_codes()
+        self.assertFalse(windll.mock_calls)
 
 
 if __name__ == '__main__':

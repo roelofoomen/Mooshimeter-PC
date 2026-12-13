@@ -38,6 +38,7 @@ Changes from original:
 import asyncio
 import contextlib
 import io
+import os
 import sys
 import time
 import platform
@@ -471,19 +472,30 @@ class MooshimeterTerminal:
         and select it once the meter has acknowledged them."""
         if index is None:
             index = self.current_ch1_mode
-        mode = self.ch1_modes[index]
         send = self.mooshimeter.send_command
-        
-        # Reconfigure while sampling, like the official apps: stopping and
-        # restarting sampling made the meter take 2-3 s to send a reading,
-        # versus 0.5 s without
-        async with self._reconfiguring('ch1'):
+
+        async def send_mode(mode):
             if 'shared' in mode:
                 await send(f"SHARED {mode['shared']}")
             await send(f"CH1:MAPPING {mode['mapping']}")
             if 'range' in mode:
                 await send(f'CH1:RANGE_I {mode["range"]}')
             await send(f"CH1:ANALYSIS {mode.get('analysis', 'MEAN')}")
+
+        # Reconfigure while sampling, like the official apps: stopping and
+        # restarting sampling made the meter take 2-3 s to send a reading,
+        # versus 0.5 s without
+        async with self._reconfiguring('ch1'):
+            try:
+                await send_mode(self.ch1_modes[index])
+            except Exception:
+                # Some commands may have gone through: put the meter back in
+                # the mode the client still shows (if the link is down, the
+                # reconnect does that instead)
+                if index != self.current_ch1_mode:
+                    with contextlib.suppress(Exception):
+                        await send_mode(self.ch1_modes[self.current_ch1_mode])
+                raise
             self.current_ch1_mode = index
             await self._sync_sampling()
     
@@ -560,9 +572,10 @@ class MooshimeterTerminal:
         quiet = contextlib.nullcontext() if self.verbose_mode else contextlib.redirect_stdout(io.StringIO())
         try:
             with quiet:
+                address = self.mooshimeter.peripheral.address
                 await self.mooshimeter.disconnect()
                 await asyncio.sleep(2)  # Let the meter start advertising again
-                if not await self.scan_and_connect(connect_timeout=RECONNECT_TIMEOUT):
+                if not await self.scan_and_connect(connect_timeout=RECONNECT_TIMEOUT, address=address):
                     return False
                 await self.configure_meter()
             return True
@@ -682,13 +695,16 @@ class MooshimeterTerminal:
                         pass
                 print(f"{Colors.YELLOW}Exiting...{Colors.RESET}")
     
-    async def scan_and_connect(self, timeout: float = 5.0, connect_timeout: float = 30.0) -> bool:
+    async def scan_and_connect(self, timeout: float = 5.0, connect_timeout: float = 30.0,
+                               address: Optional[str] = None) -> bool:
         """
         Scan for Mooshimeter and connect to strongest signal.
         
         Args:
             timeout: Scan timeout in seconds
             connect_timeout: BLE connect timeout in seconds
+            address: Connect only to the meter with this address (a reconnect
+                must not continue the display and log with another meter)
             
         Returns:
             True if connected successfully
@@ -710,9 +726,11 @@ class MooshimeterTerminal:
         
         print(f"Found {len(peripherals)} device(s)")
         sys.stdout.flush()
+        if address is not None:
+            peripherals = [p for p in peripherals if p.address == address]
         
         if not peripherals:
-            self.last_connect_error = "meter not found"
+            self.last_connect_error = f"meter {address} not found" if address else "meter not found"
             print("No Mooshimeter devices found!")
             sys.stdout.flush()
             return False
@@ -793,8 +811,10 @@ class MooshimeterTerminal:
                     if self.verbose_mode:
                         print(f"\n[DEBUG] Logging error: {e}")
             
-            # Check for continuity beep in diode mode
-            if self.ch1_modes[self.current_ch1_mode].get('beep') and value < self.beep_threshold:
+            # Check for continuity beep in diode mode; not while OVLD (e.g. a
+            # negative external voltage, which is also below the threshold)
+            if (self.ch1_modes[self.current_ch1_mode].get('beep') and value < self.beep_threshold
+                    and not self._reading_state('ch1')):
                 self.beep()
         
         def ch2_callback(meter, value):
@@ -1105,8 +1125,23 @@ class MooshimeterTerminal:
             print("Disconnected. Goodbye!")
 
 
+def enable_windows_escape_codes():
+    """Let the classic Windows console (cmd.exe, PowerShell's window, the exe
+    started by double-click) interpret the escape codes the live display
+    uses; Windows Terminal already does. Elsewhere this does nothing."""
+    if os.name != 'nt':
+        return
+    import ctypes
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+    mode = ctypes.c_uint32()
+    if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+        kernel32.SetConsoleMode(handle, mode.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+
+
 async def main():
     """Main entry point."""
+    enable_windows_escape_codes()
     # Parse command line arguments
     parser = argparse.ArgumentParser(description='Mooshimeter Terminal Interface')
     parser.add_argument('--verbose', '-v', action='store_true', 

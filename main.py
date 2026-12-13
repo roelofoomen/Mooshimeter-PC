@@ -103,6 +103,9 @@ OVER_RANGE_FACTOR = 1.32
 # filter leaves 43 % of a 50 Hz signal), otherwise 125 Hz / 32
 AC_SAMPLING = (5, 3)
 DC_SAMPLING = (0, 0)
+# Seconds between retries of an automatic rate/depth change that failed: AC
+# at 125 Hz reads far too low (the sinc filter passes ~43 % at 50 Hz)
+SAMPLING_RETRY = 2.0
 
 # CSV log columns; the flags are each channel's _reading_state
 CSV_HEADER = ("Sample,Timestamp,Rate_Hz,Depth_samples,CH1_Mode,CH1_Value,CH1_Unit,"
@@ -134,6 +137,7 @@ class MooshimeterTerminal:
         self.pending_keys = []  # Keys read from the terminal but not yet handled
         self.terminal = sys.stdout  # The live display's output, see display_readings
         self.status_message = ""  # Shown on the status line inside the live display
+        self._sampling_retry_at = 0.0  # See _resync_sampling
         self.status_tag = None  # Who set status_message, so only they clear it
         self.status_expires = 0.0
         self.sample_count = 0
@@ -436,9 +440,31 @@ class MooshimeterTerminal:
         await self._send_sampling(rate_idx if rate_idx != self.current_rate_idx else None,
                                   depth_idx if depth_idx != self.current_depth_idx else None)
     
-    async def _apply_ch1_mode(self):
-        """Send the commands for the selected CH1 mode."""
-        mode = self.ch1_modes[self.current_ch1_mode]
+    async def _resync_sampling(self, now: float):
+        """Retry, at most every SAMPLING_RETRY seconds, an automatic rate or
+        depth change that failed (e.g. after switching to AC), with a warning
+        while it keeps failing. Called from the main loop."""
+        if self._target_sampling() == (self.current_rate_idx, self.current_depth_idx):
+            self.clear_status('sampling')
+            return
+        if now < self._sampling_retry_at:
+            return
+        self._sampling_retry_at = now + SAMPLING_RETRY
+        rate_idx, depth_idx = self._target_sampling()
+        try:
+            await self._sync_sampling()
+        except Exception as e:
+            self.notify(f"Could not set {self.rate_options[rate_idx][1]} Hz / {self.depth_options[depth_idx][1]}"
+                        f" samples ({e}); retrying", Colors.RED, echo=False, tag='sampling')
+        else:
+            self.clear_status('sampling')
+
+    async def _apply_ch1_mode(self, index: Optional[int] = None):
+        """Send the commands for CH1 mode index (default: the current one),
+        and select it once the meter has acknowledged them."""
+        if index is None:
+            index = self.current_ch1_mode
+        mode = self.ch1_modes[index]
         send = self.mooshimeter.send_command
         
         # Reconfigure while sampling, like the official apps: stopping and
@@ -451,10 +477,11 @@ class MooshimeterTerminal:
             if 'range' in mode:
                 await send(f'CH1:RANGE_I {mode["range"]}')
             await send(f"CH1:ANALYSIS {mode.get('analysis', 'MEAN')}")
+            self.current_ch1_mode = index
             await self._sync_sampling()
     
-    # Labels and units follow the selected mode: as soon as a key changes it,
-    # next to the '---' shown until the meter has acknowledged the change
+    # Labels and units follow the selected mode, which a key changes only
+    # once the meter has acknowledged it (meanwhile the reading shows '---')
     @staticmethod
     def _is_ac(mode) -> bool:
         """Whether the mode measures RMS (AC) rather than MEAN (DC)."""
@@ -566,8 +593,7 @@ class MooshimeterTerminal:
             
             elif key in ('M', 'm'):
                 # Cycle CH1 mode
-                self.current_ch1_mode = (self.current_ch1_mode + step) % len(self.ch1_modes)
-                await self._apply_ch1_mode()
+                await self._apply_ch1_mode((self.current_ch1_mode + step) % len(self.ch1_modes))
             
             elif key in ('S', 's'):
                 # Cycle CH1 range
@@ -1031,6 +1057,9 @@ class MooshimeterTerminal:
                     elif not hint:
                         self.clear_status('overload')
                     
+                    # Retry a failed automatic rate/depth change
+                    await self._resync_sampling(time.time())
+
                     # Update display
                     self.display_readings()
                     

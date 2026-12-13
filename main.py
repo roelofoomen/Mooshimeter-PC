@@ -447,8 +447,7 @@ class MooshimeterTerminal:
             self.last_connect_error = str(e)
             # Drop the link so the next pass retries: if setup failed while
             # still connected, the meter would otherwise stay unconfigured
-            with contextlib.suppress(Exception):
-                await self.mooshimeter.disconnect()
+            await self.mooshimeter.disconnect()
             await asyncio.sleep(2)
             return False
     

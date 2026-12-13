@@ -88,11 +88,6 @@ _MAX_LENGTH = {
     NodeType.VAL_BIN: 1024,
 }
 
-# Seconds a write may take before the link counts as lost. Without a limit a
-# write that's never answered holds the write lock (and every command behind
-# it) until the Bluetooth stack drops the link, about 30 s later.
-WRITE_TIMEOUT = 5.0
-
 # Sentinel for node types that carry no value
 _NO_VALUE = object()
 
@@ -128,8 +123,8 @@ class Mooshimeter:
         # Called with the exception if a keep-alive write fails
         self.on_keepalive_error: Optional[Callable[[Exception], None]] = None
         self.aggregate = []
-        # True after a lost packet until a message decodes: the buffer may
-        # start mid-message, see _interpret_aggregate
+        # True after data was dropped, until a message decodes: the stream
+        # may then continue mid-message, see _interpret_aggregate
         self._resyncing = False
         self.verbose = False  # Can be set from outside for debug output
         # Set when the full config tree has been received and unpacked
@@ -139,13 +134,15 @@ class Mooshimeter:
         self.tree = build_initial_tree()
         self.code_list = self.tree.get_short_code_list()
         
-        # Setup tree expansion handler
-        node = self.tree.get_node_at_longname('ADMIN:TREE')
+        # Setup tree expansion handler. The full tree has its own ADMIN:TREE
+        # node, without this handler: a duplicate reply leaves the tree alone.
+        self._tree_node = node = self.tree.get_node_at_longname('ADMIN:TREE')
         if node:
             def expand_received_tree(meter, payload):
                 payload_bytes = bytes(payload)
                 self.tree.unpack(payload_bytes)
                 self.code_list = self.tree.get_short_code_list()
+                self._tree_node = self.tree.get_node_at_longname('ADMIN:TREE')
                 # Calculate CRC32
                 crc_node = self.tree.get_node_at_longname('ADMIN:CRC32')
                 if crc_node:
@@ -214,10 +211,8 @@ class Mooshimeter:
             if self.seq_n != -1 and seq_n != (self.seq_n + 1) % 0x100:
                 if self.verbose:
                     print(f"[DEBUG] Sequence jump: {self.seq_n} -> {seq_n}, dropping partial data")
-                # A packet was lost; any partial message is now corrupt, and
-                # this packet may start mid-message (see _interpret_aggregate)
-                self.aggregate = []
-                self._resyncing = True
+                # A packet was lost; any partial message is now corrupt
+                self._drop_buffer()
             
             self.seq_n = seq_n
             
@@ -238,21 +233,26 @@ class Mooshimeter:
             import traceback
             traceback.print_exc()
     
-    @property
-    def _tree_node(self):
-        return self.tree.get_node_at_longname('ADMIN:TREE')
+    def _drop_buffer(self):
+        """Drop all buffered data. The stream then continues at an unknown
+        point, possibly mid-message: see _interpret_aggregate."""
+        self.aggregate = []
+        self._resyncing = True
 
     @staticmethod
     def _tree_start(data, i, code):
-        """Whether data[i:] starts an ADMIN:TREE reply: its shortcode, a
-        plausible length and a zlib header (the tree is zlib-compressed).
-        None if there aren't enough bytes yet to tell."""
+        """If data[i:] starts an ADMIN:TREE reply (its shortcode, a
+        plausible length and a zlib header: the tree is zlib-compressed),
+        the reply's length; else 0. None if there aren't enough bytes yet
+        to tell."""
         if len(data) - i < 5:
             return None
         length = data[i + 1] | data[i + 2] << 8
         cmf, flg = data[i + 3], data[i + 4]
-        return (data[i] == code and 0 < length <= _MAX_LENGTH[NodeType.VAL_BIN]
-                and cmf & 0x0F == 8 and (cmf << 8 | flg) % 31 == 0)
+        if (data[i] == code and 0 < length <= _MAX_LENGTH[NodeType.VAL_BIN]
+                and cmf & 0x0F == 8 and (cmf << 8 | flg) % 31 == 0):
+            return length
+        return 0
 
     def _scan_for_tree(self):
         """Find the config tree reply in the aggregate, before the tree is loaded.
@@ -266,23 +266,21 @@ class Mooshimeter:
         """
         node = self._tree_node
         data, i = self.aggregate, 0
-        while True:
-            while (start := self._tree_start(data, i, node.code)) is False:
-                i += 1
-            length = data[i + 1] | data[i + 2] << 8 if start else 0
-            if start is None or len(data) < i + 3 + length:
-                self.aggregate = data[i:]  # Wait for the rest
-                return
-            payload = data[i + 3:i + 3 + length]
-            try:
-                zlib.decompress(bytes(payload))
-            except zlib.error:
-                i += 1
-                continue
-            self.aggregate = data[i + 3 + length:]
-            node.notification_handler(self, payload)
-            self._interpret_aggregate()
-            return
+        while (length := self._tree_start(data, i, node.code)) is not None:
+            end = i + 3 + length
+            if length:
+                if end > len(data):
+                    break  # Wait for the rest
+                self.aggregate = data[end:]
+                try:
+                    node.notification_handler(self, data[i + 3:end])
+                except zlib.error:
+                    pass  # Doesn't decompress: not a reply after all
+                else:
+                    self._interpret_aggregate()
+                    return
+            i += 1
+        self.aggregate = data[i:]
 
     def _interpret_aggregate(self):
         """Interpret aggregated message data.
@@ -300,36 +298,36 @@ class Mooshimeter:
                     # Unknown message length, so resync by dropping everything
                     if self.verbose:
                         print(f'Received unrecognized shortcode: {self.aggregate[0]}, dropping buffer')
-                    self.aggregate = []
+                    self._drop_buffer()
                     return
                 if node is self._tree_node:
                     # Only requested before the tree loaded: a late stray tail
                     # of a reply, read as a long message, would swallow the
-                    # readings behind it. Accept only a real reply's start.
-                    start = self._tree_start(self.aggregate, 0, node.code)
-                    if start is None:
+                    # readings behind it. Accept only a real (duplicate) reply.
+                    length = self._tree_start(self.aggregate, 0, node.code)
+                    if length is None:
                         return  # Wait for more data
-                    if not start:
+                    if not length:
                         if self.verbose:
                             print('ADMIN:TREE without a zlib header, dropping buffer')
-                        self.aggregate = []
+                        self._drop_buffer()
                         return
                 value = self._decode_value(node, b)
             except UnderflowException:
                 if self._resyncing and node.ntype in (NodeType.VAL_STR, NodeType.VAL_BIN):
-                    # After a lost packet the start may be mid-message, read
+                    # After dropped data the start may be mid-message, read
                     # as a long string or buffer: waiting for its length
                     # would swallow the readings behind it. Drop it instead.
                     if self.verbose:
-                        print("Incomplete string/buffer right after a lost packet, dropping buffer")
-                    self.aggregate = []
+                        print("Incomplete string/buffer right after dropped data, dropping buffer")
+                    self._drop_buffer()
                 return  # Message split across BLE packets; wait for more data
             except Exception as e:
                 # Undecodable data: drop it all, or every later notification
                 # would fail on the same bytes
                 if self.verbose:
                     print(f"Error interpreting data: {e}, dropping buffer")
-                self.aggregate = []
+                self._drop_buffer()
                 return
             
             self.aggregate = self.aggregate[b.i:]
@@ -458,14 +456,10 @@ class Mooshimeter:
             self.send_seq_n = (self.send_seq_n + 1) & 0xFF
             
             # Write to SERIN characteristic
-            try:
-                await asyncio.wait_for(
-                    self.peripheral.write_characteristic(MooshimeterUUIDs.METER_SERIN, bytes(b.bytes)),
-                    WRITE_TIMEOUT)
-            except asyncio.TimeoutError:
-                # Drop the link: the client's reconnect loop takes over
-                await self.peripheral.disconnect()
-                raise ConnectionError(f"No answer to a write within {WRITE_TIMEOUT:g} s; link dropped")
+            await self.peripheral.write_characteristic(
+                MooshimeterUUIDs.METER_SERIN,
+                bytes(b.bytes)
+            )
     
     async def load_tree(self, timeout: float = 5.0, attempts: int = 3):
         """Load full configuration tree from device.

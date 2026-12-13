@@ -127,6 +127,16 @@ class ParserTests(MeterTestCase):
         self.packet([self.ch1] + flt(2.0))
         self.assertEqual(self.values, [2.0])
 
+    def test_misread_after_dropped_data_does_not_swallow_readings(self):
+        # Any drop, not only a lost packet, leaves the stream at an unknown
+        # point: here an unknown shortcode drops the rest of the packet
+        buf = self.code('CH1:BUF')
+        self.assertNotIn(0x7E, self.meter.code_list)
+        self.packet([self.ch1] + flt(1.0) + [0x7E, 0, 0])
+        self.packet([buf, 0x84, 0x03] + [0] * 16)
+        self.packet([self.ch1] + flt(2.0))
+        self.assertEqual(self.values, [1.0, 2.0])
+
     def test_sequence_jump_right_after_wrap_to_zero(self):
         v = flt(1.5)
         self.packet([self.ch1] + v[:2], seq=255)

@@ -46,6 +46,11 @@ from .uuid_utils import UUID
 # the client gives up on the link either way.
 DISCONNECT_TIMEOUT = 2.0
 
+# Seconds a GATT read, write or notification setup may take before the link
+# counts as lost. Without a limit a call that's never answered blocks every
+# caller behind it until the Bluetooth stack drops the link, about 30 s later.
+GATT_TIMEOUT = 5.0
+
 
 class BLEPeripheral:
     """Represents a BLE peripheral device."""
@@ -124,11 +129,21 @@ class BLEPeripheral:
         try:
             await asyncio.wait_for(self.client.disconnect(), DISCONNECT_TIMEOUT)
         except Exception as e:
-            if was_connected:
-                print(f"Disconnect from {self.name} failed: {e}")
-            return
+            message = f"Disconnect from {self.name} failed: {e}"
+        else:
+            message = f"Disconnected from {self.name}"
         if was_connected:
-            print(f"Disconnected from {self.name}")
+            print(message)
+
+    async def _gatt(self, what: str, call):
+        """Await a GATT call, at most GATT_TIMEOUT seconds. On a timeout,
+        drop the link (so the client's reconnect loop takes over) and
+        raise ConnectionError."""
+        try:
+            return await asyncio.wait_for(call, GATT_TIMEOUT)
+        except asyncio.TimeoutError:
+            await self.disconnect()
+            raise ConnectionError(f"No answer to a {what} within {GATT_TIMEOUT:g} s; link dropped")
     
     def _rssi_reader(self):
         """The backend's RSSI read for a live connection, or None.
@@ -178,7 +193,7 @@ class BLEPeripheral:
             raise RuntimeError("Not connected")
         
         char_uuid = uuid.as_string()
-        value = await self.client.read_gatt_char(char_uuid)
+        value = await self._gatt('read', self.client.read_gatt_char(char_uuid))
         return bytes(value)
     
     async def write_characteristic(self, uuid: UUID, data: bytes, response: bool = True):
@@ -194,7 +209,7 @@ class BLEPeripheral:
             raise RuntimeError("Not connected")
         
         char_uuid = uuid.as_string()
-        await self.client.write_gatt_char(char_uuid, data, response=response)
+        await self._gatt('write', self.client.write_gatt_char(char_uuid, data, response=response))
     
     async def enable_notifications(self, uuid: UUID, callback: Callable[[bytes], None]):
         """
@@ -214,7 +229,7 @@ class BLEPeripheral:
             callback(bytes(data))
         
         self.notify_callbacks[char_uuid] = notification_handler
-        await self.client.start_notify(char_uuid, notification_handler)
+        await self._gatt('notification setup', self.client.start_notify(char_uuid, notification_handler))
     
     async def disable_notifications(self, uuid: UUID):
         """

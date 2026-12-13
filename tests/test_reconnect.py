@@ -8,75 +8,68 @@ from unittest import mock
 
 import main
 from src import ble_adapter
+from src.byte_pack import BytePack
 from src.mooshimeter import Mooshimeter
 from tests.test_mooshimeter import FakePeripheral, feed, fixture_tree, flt
+
+
+def make_peripheral():
+    return ble_adapter.BLEPeripheral(types.SimpleNamespace(address='00:11', name='Mooshimeter V.1'))
+
+
+async def forever(*args, **kwargs):
+    """A Bluetooth call that never answers."""
+    await asyncio.Event().wait()
 
 
 class ConnectedFlagTests(unittest.TestCase):
     """The main loop reconnects while peripheral.connected is False."""
 
-    def peripheral(self):
-        return ble_adapter.BLEPeripheral(types.SimpleNamespace(address='00:11', name='Mooshimeter V.1'))
-
     def test_false_when_the_client_cannot_be_created(self):
-        p = self.peripheral()
+        p = make_peripheral()
         with mock.patch.object(ble_adapter, 'BleakClient', side_effect=RuntimeError('adapter gone')):
             self.assertFalse(asyncio.run(p.connect()))
         self.assertIsNone(p.client)
         self.assertFalse(p.connected)
 
     def test_false_after_an_unexpected_disconnect(self):
-        p = self.peripheral()
+        p = make_peripheral()
         p.connected = True
         p._on_disconnect(None)
         self.assertFalse(p.connected)
-
-    def test_disconnect_cancels_a_pending_connect(self):
-        # A connect() cancelled mid-way (Q during a reconnect) leaves
-        # connected False; disconnect() must still release the client
-        p = self.peripheral()
-        p.client = mock.Mock(disconnect=mock.AsyncMock())
-        asyncio.run(p.disconnect())
-        p.client.disconnect.assert_awaited_once()
 
 
 class HangingTests(unittest.TestCase):
     """A Bluetooth call that never answers must not freeze the client."""
 
-    @staticmethod
-    async def forever(*args, **kwargs):
-        await asyncio.Event().wait()
-
     def test_disconnect_does_not_hang(self):
+        # Also with connected False: a link the OS still holds after a
+        # failed service discovery must be released
         for connected in (False, True):
-            p = ble_adapter.BLEPeripheral(types.SimpleNamespace(address='00:11', name='Mooshimeter V.1'))
-            p.client = mock.Mock(disconnect=self.forever)
+            p = make_peripheral()
+            p.client = mock.Mock(disconnect=mock.AsyncMock(side_effect=forever))
             p.connected = connected
             with mock.patch.object(ble_adapter, 'DISCONNECT_TIMEOUT', 0.05):
                 asyncio.run(asyncio.wait_for(p.disconnect(), 1.0))
+            p.client.disconnect.assert_awaited_once()
             self.assertFalse(p.connected)
 
-    def test_stalled_write_drops_the_link_and_frees_the_lock(self):
-        class StallingPeripheral(FakePeripheral):
-            stall = True
-            disconnect = mock.AsyncMock()
-
-            async def write_characteristic(self, uuid, data, response=True):
-                if self.stall:
-                    await HangingTests.forever()
-                await super().write_characteristic(uuid, data, response)
-
-        async def run():
-            peripheral = StallingPeripheral()
-            meter = Mooshimeter(peripheral)
-            with self.assertRaises(ConnectionError):
-                await asyncio.wait_for(meter.send_command('ADMIN:TREE'), 1.0)
-            peripheral.disconnect.assert_awaited_once()
-            peripheral.stall = False
-            await asyncio.wait_for(meter.send_command('ADMIN:TREE'), 1.0)  # Not stuck behind the lock
-            return peripheral
-        with mock.patch('src.mooshimeter.WRITE_TIMEOUT', 0.05):
-            self.assertEqual(len(asyncio.run(run()).writes), 1)
+    def test_stalled_gatt_call_drops_the_link(self):
+        # Without a limit a stalled write holds the write lock, and every
+        # command behind it, until the stack drops the link ~30 s later
+        p = make_peripheral()
+        p.client = mock.Mock(write_gatt_char=forever, read_gatt_char=forever,
+                             start_notify=forever, disconnect=mock.AsyncMock())
+        uuid = types.SimpleNamespace(as_string=lambda: 'serin')
+        calls = [lambda: p.write_characteristic(uuid, b'x'), lambda: p.read_characteristic(uuid),
+                 lambda: p.enable_notifications(uuid, print)]
+        with mock.patch.object(ble_adapter, 'GATT_TIMEOUT', 0.05):
+            for call in calls:
+                p.connected = True
+                with self.assertRaises(ConnectionError):
+                    asyncio.run(asyncio.wait_for(call(), 1.0))
+                self.assertFalse(p.connected)
+        self.assertEqual(p.client.disconnect.await_count, 3)
 
 
 class ReconnectCancelTests(unittest.TestCase):
@@ -118,8 +111,10 @@ class TreeReplyPeripheral(FakePeripheral):
         super().__init__()
         self.tail_at = tail_at
         self.seq = 0
-        tree = fixture_tree()
-        self.reply = [1, len(tree) & 0xFF, len(tree) >> 8] + tree
+        b = BytePack()
+        b.put(Mooshimeter(self).tree.get_node_at_longname('ADMIN:TREE').code)
+        b.put(len(fixture_tree()), 2)
+        self.reply = b.bytes + fixture_tree()
 
     def deliver(self, data):
         for i in range(0, len(data), 19):
@@ -138,16 +133,21 @@ class TreeReplyPeripheral(FakePeripheral):
 
 class TreeRetryTests(unittest.TestCase):
     def load(self, tail_at):
-        """Load the tree with 2 attempts, wait until the tail is in, then
-        send one CH1 reading; return (requests sent, readings received)."""
+        """Load the tree with 2 attempts and attach a CH1 callback, as the
+        client does. Once every reply and tail is in, send one CH1 reading;
+        return (requests sent, readings received)."""
         async def run():
+            loop = asyncio.get_running_loop()
             peripheral = TreeReplyPeripheral(tail_at)
             meter = Mooshimeter(peripheral)
             peripheral.meter = meter
+            start = loop.time()
             await meter.load_tree(timeout=TIMEOUT, attempts=2)
-            await asyncio.sleep(3 * TIMEOUT)
             values = []
             meter.attach_callback('CH1:VALUE', lambda m, v: values.append(round(v, 4)))
+            # The retry's reply comes 0.05 s after the retry at TIMEOUT
+            last = max(tail_at or 0, TIMEOUT + 0.05)
+            await asyncio.sleep(max(0, start + last + 0.03 - loop.time()))
             peripheral.deliver([meter.tree.get_node_at_longname('CH1:VALUE').code] + flt(1.5))
             return meter, len(peripheral.writes), values
         meter, requests, values = asyncio.run(run())
@@ -156,6 +156,8 @@ class TreeRetryTests(unittest.TestCase):
         return requests, values
 
     def test_late_tail_completes_the_first_reply(self):
+        # The retry's full reply then arrives after the tree loaded: it must
+        # not replace the tree and with it the callbacks attached since
         self.assertEqual(self.load(tail_at=TIMEOUT + 0.02)[1], [1.5])
 
     def test_tail_after_a_long_pause(self):

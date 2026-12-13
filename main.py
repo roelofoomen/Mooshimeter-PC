@@ -447,6 +447,12 @@ class MooshimeterTerminal:
             await asyncio.sleep(2)
             return False
     
+    def _link_lost(self) -> bool:
+        """Whether the BLE link is down. No client at all counts too: a
+        reconnect attempt whose BleakClient(...) raised leaves it None."""
+        client = self.mooshimeter.peripheral.client
+        return client is None or not client.is_connected
+
     async def _refresh_rssi(self):
         """Read RSSI from the connected meter (run as a background task)."""
         try:
@@ -876,7 +882,7 @@ class MooshimeterTerminal:
                     
                     # Check if BLE is still connected; if not, keep trying to
                     # reconnect until it works or the user quits
-                    if self.mooshimeter.peripheral.client and not self.mooshimeter.peripheral.client.is_connected:
+                    if self._link_lost():
                         if lost_at is None:
                             lost_at = time.time()
                             reconnect_attempts = 0

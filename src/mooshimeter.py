@@ -35,6 +35,7 @@ Changes from original:
 """
 import asyncio
 import binascii
+import time
 from typing import Optional, Callable
 
 from .uuid_utils import UUID
@@ -122,6 +123,7 @@ class Mooshimeter:
         # Called with the exception if a keep-alive write fails
         self.on_keepalive_error: Optional[Callable[[Exception], None]] = None
         self.aggregate = []
+        self._last_notification = 0.0  # time.monotonic() of the last SEROUT packet
         self.verbose = False  # Can be set from outside for debug output
         # Set when the full config tree has been received and unpacked
         self.tree_loaded = asyncio.Event()
@@ -198,6 +200,7 @@ class Mooshimeter:
             if self.verbose:
                 print(f"\n[DEBUG] Received notification: {len(data)} bytes")
             
+            self._last_notification = time.monotonic()
             b = BytePack(data)
             seq_n = b.get(1) & 0xFF
             
@@ -383,8 +386,15 @@ class Mooshimeter:
                 bytes(b.bytes)
             )
     
-    async def load_tree(self, timeout: float = 5.0, attempts: int = 3):
-        """Load full configuration tree from device."""
+    async def load_tree(self, timeout: float = 5.0, attempts: int = 3, quiet: float = 0.5):
+        """Load full configuration tree from device.
+
+        A timed-out reply may still be arriving. Before asking again, wait
+        until the meter has sent nothing for quiet seconds (at most timeout
+        seconds), then drop what came in: otherwise the old reply's tail,
+        read from mid-message, can be parsed as a long message that
+        swallows the new reply.
+        """
         print("Loading configuration tree...")
         self.tree_loaded.clear()
         for attempt in range(1, attempts + 1):
@@ -394,8 +404,18 @@ class Mooshimeter:
                 return
             except asyncio.TimeoutError:
                 print(f"Configuration tree not received (attempt {attempt}/{attempts})")
+                await self._wait_quiet(quiet, timeout)
                 self.aggregate = []
         raise RuntimeError("Configuration tree not received from meter")
+
+    async def _wait_quiet(self, quiet: float, limit: float):
+        """Wait until no notification has arrived for quiet seconds, or limit seconds have passed."""
+        deadline = time.monotonic() + limit
+        while (now := time.monotonic()) < deadline:
+            silent = now - self._last_notification
+            if silent >= quiet:
+                return
+            await asyncio.sleep(min(quiet - silent, deadline - now))
     
     async def unlock(self):
         """Unlock the meter by writing correct CRC32."""

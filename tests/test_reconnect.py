@@ -40,6 +40,45 @@ class ConnectedFlagTests(unittest.TestCase):
         p.client.disconnect.assert_awaited_once()
 
 
+class HangingTests(unittest.TestCase):
+    """A Bluetooth call that never answers must not freeze the client."""
+
+    @staticmethod
+    async def forever(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    def test_disconnect_does_not_hang(self):
+        for connected in (False, True):
+            p = ble_adapter.BLEPeripheral(types.SimpleNamespace(address='00:11', name='Mooshimeter V.1'))
+            p.client = mock.Mock(disconnect=self.forever)
+            p.connected = connected
+            with mock.patch.object(ble_adapter, 'DISCONNECT_TIMEOUT', 0.05):
+                asyncio.run(asyncio.wait_for(p.disconnect(), 1.0))
+            self.assertFalse(p.connected)
+
+    def test_stalled_write_drops_the_link_and_frees_the_lock(self):
+        class StallingPeripheral(FakePeripheral):
+            stall = True
+            disconnect = mock.AsyncMock()
+
+            async def write_characteristic(self, uuid, data, response=True):
+                if self.stall:
+                    await HangingTests.forever()
+                await super().write_characteristic(uuid, data, response)
+
+        async def run():
+            peripheral = StallingPeripheral()
+            meter = Mooshimeter(peripheral)
+            with self.assertRaises(ConnectionError):
+                await asyncio.wait_for(meter.send_command('ADMIN:TREE'), 1.0)
+            peripheral.disconnect.assert_awaited_once()
+            peripheral.stall = False
+            await asyncio.wait_for(meter.send_command('ADMIN:TREE'), 1.0)  # Not stuck behind the lock
+            return peripheral
+        with mock.patch('src.mooshimeter.WRITE_TIMEOUT', 0.05):
+            self.assertEqual(len(asyncio.run(run()).writes), 1)
+
+
 class ReconnectCancelTests(unittest.TestCase):
     def test_interrupted_reconnect_stops_its_attempt(self):
         # Ctrl-C cancels the main task while a reconnect attempt runs. The

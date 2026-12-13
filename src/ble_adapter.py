@@ -34,13 +34,17 @@ Changes from original:
 - No external hardware dependencies
 """
 import asyncio
-import contextlib
 from typing import Optional, List, Callable, Dict
 from bleak import BleakScanner, BleakClient
 from bleak.backends.device import BLEDevice
 from bleak.backends.characteristic import BleakGATTCharacteristic
 
 from .uuid_utils import UUID
+
+
+# Seconds to wait for a disconnect. On a wedged link it may never complete;
+# the client gives up on the link either way.
+DISCONNECT_TIMEOUT = 2.0
 
 
 class BLEPeripheral:
@@ -106,19 +110,25 @@ class BLEPeripheral:
             print(f"\n[BLE] Device {self.name} disconnected unexpectedly!")
     
     async def disconnect(self):
-        """Disconnect from the peripheral, or cancel a connect still in
-        progress: a connect() cancelled mid-way leaves connected False, but
-        the OS may still complete it and hold the meter."""
+        """Disconnect from the peripheral, waiting at most DISCONNECT_TIMEOUT.
+
+        Also when connected is False: a connect whose service discovery
+        failed leaves the OS link up, and the meter, connected to us, would
+        not advertise for the next attempt. (bleak returns at once if
+        there's no link.)
+        """
         if self.client is None:
             return
         self._disconnect_requested = True
-        if self.connected:
-            await self.client.disconnect()
-            self.connected = False
+        was_connected, self.connected = self.connected, False
+        try:
+            await asyncio.wait_for(self.client.disconnect(), DISCONNECT_TIMEOUT)
+        except Exception as e:
+            if was_connected:
+                print(f"Disconnect from {self.name} failed: {e}")
+            return
+        if was_connected:
             print(f"Disconnected from {self.name}")
-        else:
-            with contextlib.suppress(Exception):
-                await self.client.disconnect()
     
     def _rssi_reader(self):
         """The backend's RSSI read for a live connection, or None.

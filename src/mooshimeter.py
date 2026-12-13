@@ -88,6 +88,11 @@ _MAX_LENGTH = {
     NodeType.VAL_BIN: 1024,
 }
 
+# Seconds a write may take before the link counts as lost. Without a limit a
+# write that's never answered holds the write lock (and every command behind
+# it) until the Bluetooth stack drops the link, about 30 s later.
+WRITE_TIMEOUT = 5.0
+
 # Sentinel for node types that carry no value
 _NO_VALUE = object()
 
@@ -453,10 +458,14 @@ class Mooshimeter:
             self.send_seq_n = (self.send_seq_n + 1) & 0xFF
             
             # Write to SERIN characteristic
-            await self.peripheral.write_characteristic(
-                MooshimeterUUIDs.METER_SERIN,
-                bytes(b.bytes)
-            )
+            try:
+                await asyncio.wait_for(
+                    self.peripheral.write_characteristic(MooshimeterUUIDs.METER_SERIN, bytes(b.bytes)),
+                    WRITE_TIMEOUT)
+            except asyncio.TimeoutError:
+                # Drop the link: the client's reconnect loop takes over
+                await self.peripheral.disconnect()
+                raise ConnectionError(f"No answer to a write within {WRITE_TIMEOUT:g} s; link dropped")
     
     async def load_tree(self, timeout: float = 5.0, attempts: int = 3):
         """Load full configuration tree from device.

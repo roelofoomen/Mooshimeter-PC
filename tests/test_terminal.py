@@ -30,6 +30,7 @@ class TerminalHarness:
         self.t.mooshimeter = meter
 
         self.sent = []
+        self.fail_on = None  # A command whose write fails, as on a BLE error with the link still up
         self.accepting_at_sampling = []  # (ch1, ch2) accepting flags at each SAMPLING: command
         original_send = meter.send_command
 
@@ -37,6 +38,8 @@ class TerminalHarness:
             self.sent.append(cmd)
             if cmd.startswith('SAMPLING:'):
                 self.accepting_at_sampling.append((self.t.accepting['ch1'], self.t.accepting['ch2']))
+            if cmd == self.fail_on:
+                raise RuntimeError(f"write failed: {cmd}")
             await original_send(cmd)
         meter.send_command = send
 
@@ -209,6 +212,51 @@ class LinearRangeTests(TerminalTestCase):
         self.h.callbacks['CH2:VALUE'](self.h.meter, 46.0)
         self.h.callbacks['CH1:VALUE'](self.h.meter, 0.5)
         self.assertTrue(self.t.log_file.getvalue().endswith(',,OVLD\n'), self.t.log_file.getvalue())
+
+
+class FailedWriteTests(TerminalTestCase):
+    """A failed write leaves the client showing (and logging) what the meter
+    still has, and both channels accepting samples again."""
+
+    def press_failing(self, key, command):
+        self.h.fail_on = command
+        with self.assertRaises(RuntimeError):
+            self.press(key)
+        self.h.fail_on = None
+        self.assertEqual(self.t.accepting, {'ch1': True, 'ch2': True})
+
+    def test_failed_analysis_write_keeps_dc(self):
+        self.press_failing('2', 'CH2:ANALYSIS RMS')
+        self.assertEqual(self.t.ch2_mode['analysis'], 'MEAN')
+        self.assertEqual(self.t.ch2_label, 'Voltage')
+        self.assertEqual((self.t.current_rate_idx, self.t.current_depth_idx), (0, 0))
+
+    def test_failed_rate_write_keeps_rate(self):
+        self.press_failing('2', 'SAMPLING:RATE 5')
+        self.assertEqual(self.t.ch2_mode['analysis'], 'RMS')  # That write went through
+        self.assertEqual((self.t.current_rate_idx, self.t.current_depth_idx), (0, 0))
+        self.assertIn('Rate: 125 Hz auto', self.h.screen())
+
+    def test_failed_depth_write_keeps_depth(self):
+        self.press_failing('2', 'SAMPLING:DEPTH 3')
+        self.assertEqual((self.t.current_rate_idx, self.t.current_depth_idx), (5, 0))
+
+    def test_failed_manual_rate_write(self):
+        self.press_failing('R', 'SAMPLING:RATE 1')
+        self.assertEqual(self.t.current_rate_idx, 0)
+        self.assertTrue(self.t.rate_auto)
+
+    def test_failed_manual_depth_write(self):
+        self.press_failing('D', 'SAMPLING:DEPTH 1')
+        self.assertEqual(self.t.current_depth_idx, 0)
+        self.assertTrue(self.t.depth_auto)
+
+    def test_failed_range_writes(self):
+        self.press_failing('V', 'CH2:RANGE_I 1')
+        self.assertEqual(self.t.current_voltage_range_idx, 0)
+        self.press('M')  # Resistance, 10 kOhm (range index 1)
+        self.press_failing('S', 'CH1:RANGE_I 2')
+        self.assertEqual(self.t.ch1_modes[1]['range'], 1)
 
 
 if __name__ == '__main__':

@@ -408,31 +408,33 @@ class MooshimeterTerminal:
         """Whether CH2 or the selected CH1 mode measures AC."""
         return self._is_ac(self._mode('ch1')) or self._is_ac(self._mode('ch2'))
 
-    def _choose_auto_sampling(self):
-        """Set the automatic rate/depth for AC or DC; (rate changed, depth changed)."""
+    def _target_sampling(self):
+        """(rate index, depth index) to use: AC_SAMPLING or DC_SAMPLING where
+        automatic, the current one where set by hand."""
         rate_idx, depth_idx = AC_SAMPLING if self._any_ac() else DC_SAMPLING
-        rate_changed = self.rate_auto and self.current_rate_idx != rate_idx
-        depth_changed = self.depth_auto and self.current_depth_idx != depth_idx
-        if rate_changed:
-            self.current_rate_idx = rate_idx
-        if depth_changed:
-            self.current_depth_idx = depth_idx
-        return rate_changed, depth_changed
+        return (rate_idx if self.rate_auto else self.current_rate_idx,
+                depth_idx if self.depth_auto else self.current_depth_idx)
 
-    async def _send_sampling(self, rate: bool = True, depth: bool = True):
-        """Send the selected rate and/or depth. One ADC samples both channels,
-        so both show '---' until the meter has acknowledged."""
-        if not (rate or depth):
+    async def _send_sampling(self, rate_idx: Optional[int] = None, depth_idx: Optional[int] = None):
+        """Send a new rate and/or depth index (None: leave it). One ADC samples
+        both channels, so both show '---' until the meter has acknowledged.
+        Each index is taken over only once its write succeeded, so a failed
+        write leaves the display and the log showing what the meter has."""
+        if rate_idx is None and depth_idx is None:
             return
         async with self._reconfiguring('ch1', 'ch2'):
-            if rate:
-                await self.mooshimeter.send_command(f'SAMPLING:RATE {self.rate_options[self.current_rate_idx][0]}')
-            if depth:
-                await self.mooshimeter.send_command(f'SAMPLING:DEPTH {self.depth_options[self.current_depth_idx][0]}')
+            if rate_idx is not None:
+                await self.mooshimeter.send_command(f'SAMPLING:RATE {self.rate_options[rate_idx][0]}')
+                self.current_rate_idx = rate_idx
+            if depth_idx is not None:
+                await self.mooshimeter.send_command(f'SAMPLING:DEPTH {self.depth_options[depth_idx][0]}')
+                self.current_depth_idx = depth_idx
 
     async def _sync_sampling(self):
         """Move automatic rate/depth to match AC/DC, sending only what changed."""
-        await self._send_sampling(*self._choose_auto_sampling())
+        rate_idx, depth_idx = self._target_sampling()
+        await self._send_sampling(rate_idx if rate_idx != self.current_rate_idx else None,
+                                  depth_idx if depth_idx != self.current_depth_idx else None)
     
     async def _apply_ch1_mode(self):
         """Send the commands for the selected CH1 mode."""
@@ -480,10 +482,12 @@ class MooshimeterTerminal:
         return self.ch2_mode['unit']
 
     async def _toggle_ac(self, channel: str, mode):
-        """Switch a mode that has 'analysis' between MEAN (DC) and RMS (AC)."""
-        mode['analysis'] = 'MEAN' if mode['analysis'] == 'RMS' else 'RMS'
+        """Switch a mode that has 'analysis' between MEAN (DC) and RMS (AC),
+        once the meter has acknowledged it."""
+        analysis = 'MEAN' if mode['analysis'] == 'RMS' else 'RMS'
         async with self._reconfiguring(channel):
-            await self.mooshimeter.send_command(f"{channel.upper()}:ANALYSIS {mode['analysis']}")
+            await self.mooshimeter.send_command(f"{channel.upper()}:ANALYSIS {analysis}")
+            mode['analysis'] = analysis
             await self._sync_sampling()
 
     async def _reconnect(self, status) -> bool:
@@ -552,15 +556,13 @@ class MooshimeterTerminal:
             
             if key in ('R', 'r'):
                 # Cycle sample rate; from now on it's manual
-                self.current_rate_idx = (self.current_rate_idx + step) % len(self.rate_options)
+                await self._send_sampling(rate_idx=(self.current_rate_idx + step) % len(self.rate_options))
                 self.rate_auto = False
-                await self._send_sampling(rate=True, depth=False)
             
             elif key in ('D', 'd'):
                 # Cycle sample depth; from now on it's manual
-                self.current_depth_idx = (self.current_depth_idx + step) % len(self.depth_options)
+                await self._send_sampling(depth_idx=(self.current_depth_idx + step) % len(self.depth_options))
                 self.depth_auto = False
-                await self._send_sampling(rate=False, depth=True)
             
             elif key in ('M', 'm'):
                 # Cycle CH1 mode
@@ -571,15 +573,17 @@ class MooshimeterTerminal:
                 # Cycle CH1 range
                 mode = self.ch1_modes[self.current_ch1_mode]
                 if len(mode.get('ranges', [])) > 1:
-                    mode['range'] = (mode['range'] + step) % len(mode['ranges'])
+                    new_range = (mode['range'] + step) % len(mode['ranges'])
                     async with self._reconfiguring('ch1'):
-                        await self.mooshimeter.send_command(f'CH1:RANGE_I {mode["range"]}')
+                        await self.mooshimeter.send_command(f'CH1:RANGE_I {new_range}')
+                        mode['range'] = new_range
             
             elif key in ('V', 'v'):
                 # Cycle CH2 voltage range
-                self.current_voltage_range_idx = (self.current_voltage_range_idx + step) % len(self.ch2_ranges)
+                new_range = (self.current_voltage_range_idx + step) % len(self.ch2_ranges)
                 async with self._reconfiguring('ch2'):
-                    await self.mooshimeter.send_command(f'CH2:RANGE_I {self.current_voltage_range_idx}')
+                    await self.mooshimeter.send_command(f'CH2:RANGE_I {new_range}')
+                    self.current_voltage_range_idx = new_range
             
             elif key == '1':
                 # CH1 AC/DC, in modes that can measure AC
@@ -793,8 +797,7 @@ class MooshimeterTerminal:
         # Sample rate and depth: automatic for AC/DC, or whatever was
         # selected with R/D. Always sent: after a reconnect the meter's
         # settings are unknown
-        self._choose_auto_sampling()
-        await self._send_sampling()
+        await self._send_sampling(*self._target_sampling())
         
         # CH1: the selected mode (Current at startup, kept across reconnects)
         await self._apply_ch1_mode()

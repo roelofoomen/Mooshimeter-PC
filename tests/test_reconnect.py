@@ -9,7 +9,7 @@ from unittest import mock
 import main
 from src import ble_adapter
 from src.mooshimeter import Mooshimeter
-from tests.test_mooshimeter import FakePeripheral, feed, fixture_tree
+from tests.test_mooshimeter import FakePeripheral, feed, fixture_tree, flt
 
 
 class ConnectedFlagTests(unittest.TestCase):
@@ -68,16 +68,16 @@ TIMEOUT = 0.1  # The client's tree timeout in these tests
 
 class TreeReplyPeripheral(FakePeripheral):
     """Answers ADMIN:TREE requests; the first reply is slow. Most of it
-    arrives just before the client times out. With tail_late, its last
-    7 bytes arrive just after; otherwise they never do. The tail starts
+    arrives just before the client times out; its last 7 bytes arrive
+    tail_at seconds after the request, or never (None). The tail starts
     with byte 1 (ADMIN:TREE's shortcode) and a plausible length, so parsed
-    on its own it swallows the next reply. Later replies are prompt."""
+    on its own it swallows what follows. Later replies are prompt."""
 
     SPLIT = 428
 
-    def __init__(self, tail_late):
+    def __init__(self, tail_at):
         super().__init__()
-        self.tail_late = tail_late
+        self.tail_at = tail_at
         self.seq = 0
         tree = fixture_tree()
         self.reply = [1, len(tree) & 0xFF, len(tree) >> 8] + tree
@@ -91,30 +91,41 @@ class TreeReplyPeripheral(FakePeripheral):
         loop = asyncio.get_running_loop()
         if len(self.writes) == 1:
             loop.call_later(TIMEOUT - 0.01, self.deliver, self.reply[:self.SPLIT])
-            if self.tail_late:
-                loop.call_later(TIMEOUT + 0.02, self.deliver, self.reply[self.SPLIT:])
+            if self.tail_at is not None:
+                loop.call_later(self.tail_at, self.deliver, self.reply[self.SPLIT:])
         else:
             loop.call_later(0.05, self.deliver, self.reply)
 
 
 class TreeRetryTests(unittest.TestCase):
-    def load(self, tail_late):
+    def load(self, tail_at):
+        """Load the tree with 2 attempts, wait until the tail is in, then
+        send one CH1 reading; return (requests sent, readings received)."""
         async def run():
-            peripheral = TreeReplyPeripheral(tail_late)
+            peripheral = TreeReplyPeripheral(tail_at)
             meter = Mooshimeter(peripheral)
             peripheral.meter = meter
             await meter.load_tree(timeout=TIMEOUT, attempts=2)
-            return meter, peripheral
-        meter, peripheral = asyncio.run(run())
+            await asyncio.sleep(3 * TIMEOUT)
+            values = []
+            meter.attach_callback('CH1:VALUE', lambda m, v: values.append(round(v, 4)))
+            peripheral.deliver([meter.tree.get_node_at_longname('CH1:VALUE').code] + flt(1.5))
+            return meter, len(peripheral.writes), values
+        meter, requests, values = asyncio.run(run())
         self.assertTrue(meter.tree_loaded.is_set())
         self.assertIsNotNone(meter.tree.get_node_at_longname('CH1:VALUE'))
-        return len(peripheral.writes)
+        return requests, values
 
     def test_late_tail_completes_the_first_reply(self):
-        self.assertEqual(self.load(tail_late=True), 1)  # No second request
+        self.assertEqual(self.load(tail_at=TIMEOUT + 0.02)[1], [1.5])
+
+    def test_tail_after_a_long_pause(self):
+        # The tail comes after the retry's reply: it must neither spoil the
+        # retry nor, once the tree is in, swallow the readings behind it
+        self.assertEqual(self.load(tail_at=2 * TIMEOUT + 0.02)[1], [1.5])
 
     def test_abandoned_reply_does_not_spoil_the_retry(self):
-        self.assertEqual(self.load(tail_late=False), 2)
+        self.assertEqual(self.load(tail_at=None), (2, [1.5]))
 
 
 if __name__ == '__main__':

@@ -35,7 +35,7 @@ Changes from original:
 """
 import asyncio
 import binascii
-import time
+import zlib
 from typing import Optional, Callable
 
 from .uuid_utils import UUID
@@ -88,10 +88,6 @@ _MAX_LENGTH = {
     NodeType.VAL_BIN: 1024,
 }
 
-# Seconds without notifications after which a timed-out config tree reply
-# counts as finished (see load_tree)
-TREE_QUIET = 0.5
-
 # Sentinel for node types that carry no value
 _NO_VALUE = object()
 
@@ -130,7 +126,6 @@ class Mooshimeter:
         # True after a lost packet until a message decodes: the buffer may
         # start mid-message, see _interpret_aggregate
         self._resyncing = False
-        self._last_notification = 0.0  # time.monotonic() of the last SEROUT packet
         self.verbose = False  # Can be set from outside for debug output
         # Set when the full config tree has been received and unpacked
         self.tree_loaded = asyncio.Event()
@@ -207,7 +202,6 @@ class Mooshimeter:
             if self.verbose:
                 print(f"\n[DEBUG] Received notification: {len(data)} bytes")
             
-            self._last_notification = time.monotonic()
             b = BytePack(data)
             seq_n = b.get(1) & 0xFF
             
@@ -229,13 +223,62 @@ class Mooshimeter:
                 print(f"[DEBUG] Aggregate size: {len(self.aggregate)} bytes")
             
             # Try to interpret the aggregate
-            self._interpret_aggregate()
+            if self.tree_loaded.is_set():
+                self._interpret_aggregate()
+            else:
+                self._scan_for_tree()
         except Exception as e:
             # Print notification errors for debugging
             print(f"\n[ERROR] Notification handler error: {e}")
             import traceback
             traceback.print_exc()
     
+    @property
+    def _tree_node(self):
+        return self.tree.get_node_at_longname('ADMIN:TREE')
+
+    @staticmethod
+    def _tree_start(data, i, code):
+        """Whether data[i:] starts an ADMIN:TREE reply: its shortcode, a
+        plausible length and a zlib header (the tree is zlib-compressed).
+        None if there aren't enough bytes yet to tell."""
+        if len(data) - i < 5:
+            return None
+        length = data[i + 1] | data[i + 2] << 8
+        cmf, flg = data[i + 3], data[i + 4]
+        return (data[i] == code and 0 < length <= _MAX_LENGTH[NodeType.VAL_BIN]
+                and cmf & 0x0F == 8 and (cmf << 8 | flg) % 31 == 0)
+
+    def _scan_for_tree(self):
+        """Find the config tree reply in the aggregate, before the tree is loaded.
+
+        Until then the tree is the only message that matters, and a reply
+        can be late, split, or follow an abandoned partial one (see
+        load_tree). So instead of parsing the stream from wherever it
+        stands, look for a reply's signature (_tree_start): bytes before
+        one are dropped, and a candidate that doesn't decompress is
+        skipped a byte at a time, so a reply behind a stale one is found.
+        """
+        node = self._tree_node
+        data, i = self.aggregate, 0
+        while True:
+            while (start := self._tree_start(data, i, node.code)) is False:
+                i += 1
+            length = data[i + 1] | data[i + 2] << 8 if start else 0
+            if start is None or len(data) < i + 3 + length:
+                self.aggregate = data[i:]  # Wait for the rest
+                return
+            payload = data[i + 3:i + 3 + length]
+            try:
+                zlib.decompress(bytes(payload))
+            except zlib.error:
+                i += 1
+                continue
+            self.aggregate = data[i + 3 + length:]
+            node.notification_handler(self, payload)
+            self._interpret_aggregate()
+            return
+
     def _interpret_aggregate(self):
         """Interpret aggregated message data.
 
@@ -254,6 +297,18 @@ class Mooshimeter:
                         print(f'Received unrecognized shortcode: {self.aggregate[0]}, dropping buffer')
                     self.aggregate = []
                     return
+                if node is self._tree_node:
+                    # Only requested before the tree loaded: a late stray tail
+                    # of a reply, read as a long message, would swallow the
+                    # readings behind it. Accept only a real reply's start.
+                    start = self._tree_start(self.aggregate, 0, node.code)
+                    if start is None:
+                        return  # Wait for more data
+                    if not start:
+                        if self.verbose:
+                            print('ADMIN:TREE without a zlib header, dropping buffer')
+                        self.aggregate = []
+                        return
                 value = self._decode_value(node, b)
             except UnderflowException:
                 if self._resyncing and node.ntype in (NodeType.VAL_STR, NodeType.VAL_BIN):
@@ -406,11 +461,8 @@ class Mooshimeter:
     async def load_tree(self, timeout: float = 5.0, attempts: int = 3):
         """Load full configuration tree from device.
 
-        A timed-out reply may still be arriving. Before asking again, wait
-        until the meter has sent nothing for TREE_QUIET seconds (at most
-        timeout seconds): a late reply then completes the tree. Otherwise
-        drop what came in, or the old reply's tail, read from mid-message,
-        could be parsed as a long message that swallows the new reply.
+        A timed-out reply may still be arriving when the request is
+        repeated; _scan_for_tree finds whichever reply completes first.
         """
         print("Loading configuration tree...")
         self.tree_loaded.clear()
@@ -421,23 +473,8 @@ class Mooshimeter:
                 return
             except asyncio.TimeoutError:
                 print(f"Configuration tree not received (attempt {attempt}/{attempts})")
-                if attempt == attempts:
-                    break
-                await self._wait_quiet(TREE_QUIET, timeout)
-                if self.tree_loaded.is_set():
-                    return
-                self.aggregate = []
         raise RuntimeError("Configuration tree not received from meter")
 
-    async def _wait_quiet(self, quiet: float, limit: float):
-        """Wait until no notification has arrived for quiet seconds, or limit seconds have passed."""
-        deadline = time.monotonic() + limit
-        while (now := time.monotonic()) < deadline:
-            silent = now - self._last_notification
-            if silent >= quiet:
-                return
-            await asyncio.sleep(min(quiet - silent, deadline - now))
-    
     async def unlock(self):
         """Unlock the meter by writing correct CRC32."""
         crc_node = self.tree.get_node_at_longname('ADMIN:CRC32')

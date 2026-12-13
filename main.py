@@ -77,6 +77,9 @@ RSSI_INTERVAL = 2.0
 # Terminal escape sequences: CSI (ESC [ ... final byte), SS3 (ESC O x) or a
 # lone ESC
 ESCAPE_SEQUENCE = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|O.|.)?', re.DOTALL)
+# The start of an escape sequence at the end of a read, cut off by the
+# read's size limit
+PARTIAL_ESCAPE = re.compile(r'\x1b(?:\[[0-?]*[ -/]*|O)?\Z')
 
 # BLE connect timeout for reconnect attempts. Connecting normally takes about
 # a second; at the edge of range a failing connect would otherwise hang for
@@ -255,6 +258,10 @@ class MooshimeterTerminal:
                 # them, so fast keypresses got stuck or lost.
                 if not self.pending_keys and select.select([sys.stdin], [], [], 0)[0]:
                     data = os.read(sys.stdin.fileno(), 64).decode('utf-8', errors='ignore')
+                    # A held key can fill a read and cut a sequence in two:
+                    # read its rest, already waiting, before stripping
+                    while PARTIAL_ESCAPE.search(data) and select.select([sys.stdin], [], [], 0)[0]:
+                        data += os.read(sys.stdin.fileno(), 64).decode('utf-8', errors='ignore')
                     # Arrow and function keys arrive as escape sequences (e.g.
                     # ESC [ D for left arrow); drop them so their letters
                     # aren't read as commands (D = depth up)

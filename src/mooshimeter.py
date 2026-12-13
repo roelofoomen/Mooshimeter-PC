@@ -88,6 +88,10 @@ _MAX_LENGTH = {
     NodeType.VAL_BIN: 1024,
 }
 
+# Seconds without notifications after which a timed-out config tree reply
+# counts as finished (see load_tree)
+TREE_QUIET = 0.5
+
 # Sentinel for node types that carry no value
 _NO_VALUE = object()
 
@@ -386,14 +390,14 @@ class Mooshimeter:
                 bytes(b.bytes)
             )
     
-    async def load_tree(self, timeout: float = 5.0, attempts: int = 3, quiet: float = 0.5):
+    async def load_tree(self, timeout: float = 5.0, attempts: int = 3):
         """Load full configuration tree from device.
 
         A timed-out reply may still be arriving. Before asking again, wait
-        until the meter has sent nothing for quiet seconds (at most timeout
-        seconds), then drop what came in: otherwise the old reply's tail,
-        read from mid-message, can be parsed as a long message that
-        swallows the new reply.
+        until the meter has sent nothing for TREE_QUIET seconds (at most
+        timeout seconds): a late reply then completes the tree. Otherwise
+        drop what came in, or the old reply's tail, read from mid-message,
+        could be parsed as a long message that swallows the new reply.
         """
         print("Loading configuration tree...")
         self.tree_loaded.clear()
@@ -404,7 +408,11 @@ class Mooshimeter:
                 return
             except asyncio.TimeoutError:
                 print(f"Configuration tree not received (attempt {attempt}/{attempts})")
-                await self._wait_quiet(quiet, timeout)
+                if attempt == attempts:
+                    break
+                await self._wait_quiet(TREE_QUIET, timeout)
+                if self.tree_loaded.is_set():
+                    return
                 self.aggregate = []
         raise RuntimeError("Configuration tree not received from meter")
 

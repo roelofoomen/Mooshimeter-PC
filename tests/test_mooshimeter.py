@@ -13,6 +13,18 @@ from src.mooshimeter import Mooshimeter
 FIXTURE = os.path.join(os.path.dirname(__file__), 'fixtures', 'tree.bin')
 
 
+def fixture_tree() -> list:
+    """The captured config tree, as the ADMIN:TREE payload bytes."""
+    with open(FIXTURE, 'rb') as f:
+        return list(f.read())
+
+
+def feed(meter, payload, seq):
+    """Feed one SEROUT notification with this sequence byte; return the next one."""
+    meter._handle_notification(bytearray([seq] + payload))
+    return (seq + 1) & 0xFF
+
+
 class FakePeripheral:
     """Records writes instead of sending them over BLE."""
 
@@ -33,9 +45,7 @@ class MeterTestCase(unittest.TestCase):
         asyncio.set_event_loop(self.loop)
         self.peripheral = FakePeripheral()
         self.meter = Mooshimeter(self.peripheral)
-        with open(FIXTURE, 'rb') as f:
-            tree_bytes = list(f.read())
-        self.meter.tree.get_node_at_longname('ADMIN:TREE').notification_handler(self.meter, tree_bytes)
+        self.meter.tree.get_node_at_longname('ADMIN:TREE').notification_handler(self.meter, fixture_tree())
         self.ch1 = self.code('CH1:VALUE')
         self.values = []
         self.meter.attach_callback('CH1:VALUE', lambda m, v: self.values.append(round(v, 4)))
@@ -50,10 +60,7 @@ class MeterTestCase(unittest.TestCase):
 
     def packet(self, payload, seq=None):
         """Feed one SEROUT notification; the sequence byte counts up by default."""
-        if seq is None:
-            seq = self.seq
-        self.seq = (seq + 1) & 0xFF
-        self.meter._handle_notification(bytearray([seq] + payload))
+        self.seq = feed(self.meter, payload, self.seq if seq is None else seq)
 
 
 class TreeTests(MeterTestCase):

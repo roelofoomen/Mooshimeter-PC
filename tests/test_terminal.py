@@ -231,11 +231,31 @@ class FailedWriteTests(TerminalTestCase):
         self.assertEqual(self.t.ch2_label, 'Voltage')
         self.assertEqual((self.t.current_rate_idx, self.t.current_depth_idx), (0, 0))
 
-    def test_failed_rate_write_keeps_rate(self):
+    def test_failed_rate_write_keeps_rate_and_is_retried(self):
         self.press_failing('2', 'SAMPLING:RATE 5')
         self.assertEqual(self.t.ch2_mode['analysis'], 'RMS')  # That write went through
         self.assertEqual((self.t.current_rate_idx, self.t.current_depth_idx), (0, 0))
         self.assertIn('Rate: 125 Hz auto', self.h.screen())
+        # AC at 125 Hz reads far too low: the main loop retries the change
+        self.h.fail_on = 'SAMPLING:RATE 5'
+        self.run_async(self.t._resync_sampling(now=100.0))  # Fails again: no exception, a warning
+        self.assertIn('4000 Hz', self.t.status_message)
+        self.h.fail_on = None
+        self.h.sent.clear()
+        self.run_async(self.t._resync_sampling(now=101.0))  # Too soon to retry
+        self.assertEqual(self.h.sent, [])
+        self.run_async(self.t._resync_sampling(now=100.0 + main.SAMPLING_RETRY))
+        self.assertEqual(self.h.sent, ['SAMPLING:RATE 5', 'SAMPLING:DEPTH 3'])
+        self.assertEqual((self.t.current_rate_idx, self.t.current_depth_idx), (5, 3))
+        self.assertEqual(self.t.status_message, '')
+        self.h.sent.clear()
+        self.run_async(self.t._resync_sampling(now=1000.0))  # In sync: nothing to send
+        self.assertEqual(self.h.sent, [])
+
+    def test_failed_mode_write_keeps_mode(self):
+        self.press_failing('M', 'SHARED RESISTANCE')
+        self.assertEqual(self.t.current_ch1_mode, 0)
+        self.assertEqual(self.t.ch1_label, 'Current')
 
     def test_failed_depth_write_keeps_depth(self):
         self.press_failing('2', 'SAMPLING:DEPTH 3')

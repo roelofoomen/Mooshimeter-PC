@@ -222,13 +222,21 @@ class SendTests(MeterTestCase):
         async def send():
             await self.meter.send_command('SHARED RESISTANCE')
             await self.meter.send_command('CH1:MAPPING shared')
-            await self.meter.send_command('SHARED NO_SUCH_CHOICE')
         self.loop.run_until_complete(send())
         index = self.meter.tree.get_node_at_longname
         self.assertEqual([w[1:] for w in self.peripheral.writes], [
             bytes([self.code('SHARED') | 0x80, index('SHARED:RESISTANCE').get_index()]),
             bytes([self.code('CH1:MAPPING') | 0x80, index('CH1:MAPPING:SHARED').get_index()]),
         ])
+
+    def test_unsendable_command_raises(self):
+        # Callers take a normal return as "sent": a command that can't be
+        # sent must not look like one that was
+        for cmd in ('SHARED NO_SUCH_CHOICE', 'NO:SUCH:NODE 1', 'CH1', 'ADMIN:TREE 1'):
+            with self.subTest(cmd=cmd), self.assertRaises(ValueError):
+                self.loop.run_until_complete(self.meter.send_command(cmd))
+        self.assertEqual(self.peripheral.writes, [])
+
 
 
 if __name__ == '__main__':

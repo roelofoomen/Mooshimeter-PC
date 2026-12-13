@@ -386,18 +386,17 @@ class Mooshimeter:
             node_str = cmd
             payload_str = None
         
+        # A command that can't be sent raises ValueError: callers take a
+        # normal return as "sent" and record the new setting
         node = self.tree.get_node_at_longname(node_str)
         if node is None:
-            if self.verbose:
-                print(f'[ERROR] Node {node_str} not found in config tree!')
-            return
+            raise ValueError(f'{node_str} is not in the config tree')
         
         if node.code == -1:
             if self.verbose:
-                print('This command does not have a value associated.')
                 print('Children of this command:')
                 self.tree.enumerate(node)
-            return
+            raise ValueError(f'{node_str} has no value to read or write')
         
         # Build command packet
         b = BytePack()
@@ -410,17 +409,14 @@ class Mooshimeter:
             b.put(node.code + 0x80)
             
             if node.ntype == NodeType.PLAIN or node.ntype == NodeType.LINK:
-                if self.verbose:
-                    print("This command doesn't accept a payload")
-                return
+                raise ValueError(f"{node_str} doesn't accept a payload")
             elif node.ntype in _INT_FORMATS:
                 size, _ = _INT_FORMATS[node.ntype]
                 if node.ntype == NodeType.CHOOSER and not payload_str.isdigit():
                     # A chooser also accepts a child name, e.g. "CH1:MAPPING SHARED"
                     choice = next((c for c in node.children if c.name == payload_str.upper()), None)
                     if choice is None:
-                        print(f'[ERROR] {node_str} has no choice {payload_str}')
-                        return
+                        raise ValueError(f'{node_str} has no choice {payload_str}')
                     b.put(choice.get_index(), size)
                 else:
                     b.put(int(payload_str), size)
@@ -428,9 +424,7 @@ class Mooshimeter:
                 b.put(len(payload_str), 2)
                 b.put([ord(c) for c in payload_str])
             elif node.ntype == NodeType.VAL_BIN:
-                if self.verbose:
-                    print("Binary payload not supported in command string")
-                return
+                raise ValueError(f"{node_str}: binary payload not supported in a command string")
             elif node.ntype == NodeType.VAL_FLT:
                 b.put(float(payload_str))
         

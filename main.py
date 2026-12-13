@@ -411,20 +411,25 @@ class MooshimeterTerminal:
         attempt = asyncio.create_task(self._reconnect_attempt())
         last_draw = 0.0
         echo = True
-        while not attempt.done():
-            if time.time() - last_draw >= 1.0:
-                last_draw = time.time()
-                self.notify(status(), tag='reconnect', echo=echo)
-                echo = False  # In verbose mode, print the status once per attempt
-                self.display_readings()
-            if self.check_keyboard() in ('q', 'Q'):
+        try:
+            while not attempt.done():
+                if time.time() - last_draw >= 1.0:
+                    last_draw = time.time()
+                    self.notify(status(), tag='reconnect', echo=echo)
+                    echo = False  # In verbose mode, print the status once per attempt
+                    self.display_readings()
+                if self.check_keyboard() in ('q', 'Q'):
+                    self.running = False
+                    return False
+                await asyncio.sleep(0.1)
+            return attempt.result()
+        finally:
+            # On Q, or when this wait is cancelled (Ctrl-C): stop the attempt
+            # too. It redirects stdout and could still connect a new meter.
+            if not attempt.done():
                 attempt.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await attempt
-                self.running = False
-                return False
-            await asyncio.sleep(0.1)
-        return attempt.result()
     
     async def _reconnect_attempt(self) -> bool:
         # Outside verbose mode, hide the scan/connect output: it would scroll

@@ -127,6 +127,9 @@ class Mooshimeter:
         # Called with the exception if a keep-alive write fails
         self.on_keepalive_error: Optional[Callable[[Exception], None]] = None
         self.aggregate = []
+        # True after a lost packet until a message decodes: the buffer may
+        # start mid-message, see _interpret_aggregate
+        self._resyncing = False
         self._last_notification = 0.0  # time.monotonic() of the last SEROUT packet
         self.verbose = False  # Can be set from outside for debug output
         # Set when the full config tree has been received and unpacked
@@ -212,8 +215,10 @@ class Mooshimeter:
             if self.seq_n != -1 and seq_n != (self.seq_n + 1) % 0x100:
                 if self.verbose:
                     print(f"[DEBUG] Sequence jump: {self.seq_n} -> {seq_n}, dropping partial data")
-                # A packet was lost; any partial message is now corrupt
+                # A packet was lost; any partial message is now corrupt, and
+                # this packet may start mid-message (see _interpret_aggregate)
                 self.aggregate = []
+                self._resyncing = True
             
             self.seq_n = seq_n
             
@@ -251,6 +256,13 @@ class Mooshimeter:
                     return
                 value = self._decode_value(node, b)
             except UnderflowException:
+                if self._resyncing and node.ntype in (NodeType.VAL_STR, NodeType.VAL_BIN):
+                    # After a lost packet the start may be mid-message, read
+                    # as a long string or buffer: waiting for its length
+                    # would swallow the readings behind it. Drop it instead.
+                    if self.verbose:
+                        print("Incomplete string/buffer right after a lost packet, dropping buffer")
+                    self.aggregate = []
                 return  # Message split across BLE packets; wait for more data
             except Exception as e:
                 # Undecodable data: drop it all, or every later notification
@@ -261,6 +273,7 @@ class Mooshimeter:
                 return
             
             self.aggregate = self.aggregate[b.i:]
+            self._resyncing = False
             if value is _NO_VALUE:
                 continue
             try:

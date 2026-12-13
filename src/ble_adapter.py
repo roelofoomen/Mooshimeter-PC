@@ -34,6 +34,7 @@ Changes from original:
 - No external hardware dependencies
 """
 import asyncio
+import contextlib
 from typing import Optional, List, Callable, Dict
 from bleak import BleakScanner, BleakClient
 from bleak.backends.device import BLEDevice
@@ -105,12 +106,19 @@ class BLEPeripheral:
             print(f"\n[BLE] Device {self.name} disconnected unexpectedly!")
     
     async def disconnect(self):
-        """Disconnect from the peripheral."""
-        if self.client and self.connected:
-            self._disconnect_requested = True
+        """Disconnect from the peripheral, or cancel a connect still in
+        progress: a connect() cancelled mid-way leaves connected False, but
+        the OS may still complete it and hold the meter."""
+        if self.client is None:
+            return
+        self._disconnect_requested = True
+        if self.connected:
             await self.client.disconnect()
             self.connected = False
             print(f"Disconnected from {self.name}")
+        else:
+            with contextlib.suppress(Exception):
+                await self.client.disconnect()
     
     def _rssi_reader(self):
         """The backend's RSSI read for a live connection, or None.

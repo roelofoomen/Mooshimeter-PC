@@ -117,6 +117,16 @@ class ParserTests(MeterTestCase):
         self.packet([self.ch1] + v, seq=12)  # 11 was lost
         self.assertEqual(self.values, [1.5])
 
+    def test_misread_after_sequence_jump_does_not_swallow_readings(self):
+        # The packet after a lost one can start mid-message. If its first
+        # bytes read as CH1:BUF with a plausible length (900), waiting for
+        # those bytes would swallow about 23 s of readings at 125 Hz / 32
+        buf = self.code('CH1:BUF')
+        self.packet([self.ch1] + flt(1.0)[:2], seq=10)
+        self.packet([buf, 0x84, 0x03] + [0] * 16, seq=12)  # 11 was lost
+        self.packet([self.ch1] + flt(2.0))
+        self.assertEqual(self.values, [2.0])
+
     def test_sequence_jump_right_after_wrap_to_zero(self):
         v = flt(1.5)
         self.packet([self.ch1] + v[:2], seq=255)

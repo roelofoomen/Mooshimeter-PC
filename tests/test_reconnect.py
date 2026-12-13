@@ -1,9 +1,12 @@
 """Offline tests for noticing a lost link and reloading the config tree."""
 import asyncio
+import io
+import sys
 import types
 import unittest
 from unittest import mock
 
+import main
 from src import ble_adapter
 from src.mooshimeter import Mooshimeter
 from tests.test_mooshimeter import FakePeripheral, feed, fixture_tree
@@ -27,6 +30,37 @@ class ConnectedFlagTests(unittest.TestCase):
         p.connected = True
         p._on_disconnect(None)
         self.assertFalse(p.connected)
+
+    def test_disconnect_cancels_a_pending_connect(self):
+        # A connect() cancelled mid-way (Q during a reconnect) leaves
+        # connected False; disconnect() must still release the client
+        p = self.peripheral()
+        p.client = mock.Mock(disconnect=mock.AsyncMock())
+        asyncio.run(p.disconnect())
+        p.client.disconnect.assert_awaited_once()
+
+
+class ReconnectCancelTests(unittest.TestCase):
+    def test_interrupted_reconnect_stops_its_attempt(self):
+        # Ctrl-C cancels the main task while a reconnect attempt runs. The
+        # attempt must stop too: it redirects stdout and may connect anew.
+        with mock.patch.object(main.MooshimeterTerminal, '_setup_keyboard',
+                               lambda t: setattr(t, 'keyboard_method', None)):
+            t = main.MooshimeterTerminal()
+        t.display_readings = lambda: None  # Not configured: no ranges to show
+        t.mooshimeter = types.SimpleNamespace(disconnect=mock.AsyncMock(), peripheral=None)
+        stdout = sys.stdout
+
+        async def run():
+            reconnect = asyncio.create_task(t._reconnect(lambda: 'reconnecting'))
+            await asyncio.sleep(0.05)  # The attempt is now in its 2 s wait
+            reconnect.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await reconnect
+            return [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+        left = asyncio.run(run())
+        self.assertEqual(left, [])
+        self.assertIs(sys.stdout, stdout)
 
 
 TIMEOUT = 0.1  # The client's tree timeout in these tests
